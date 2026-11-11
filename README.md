@@ -138,3 +138,7 @@ CI builds and uploads artifacts for Windows x86_64 and Linux x86_64 on every pus
 
 - [SPEC.md](./SPEC.md) — Full protocol specification (entry format, hash chain, streaming, failure semantics)
 - [docs/AAT-MAPPING.md](./docs/AAT-MAPPING.md) — Field-by-field mapping to IETF Agent Audit Trail (draft-sharif-agent-audit-trail-00)
+
+---
+
+Author: [Nils Wendelboe Holmager](https://nilsholmager.com/) · [Project context and connected work](https://nilsholmager.com/research/llm-harness-proxy/)
