@@ -1,4 +1,4 @@
-﻿# Harness Protocol Specification
+# Harness Protocol Specification
 
 **Version:** 1
 **Status:** Draft
@@ -8,9 +8,9 @@
 
 ## 1. Overview
 
-The Harness Protocol defines an enforcement and transport architecture for tamper-evident, append-only ledgers of LLM reasoning and actions. It builds upon the baseline ledger format defined in the *Agent Audit Trail* specification (`draft-sharif-agent-audit-trail`) by introducing strict fail-closed action gating, streaming continuations, and an invisible Man-In-The-Middle (MITM) proxy deployment model.
+The Harness Protocol defines an enforcement and transport architecture for hash-chained, append-only ledgers of LLM reasoning and actions. It builds upon the baseline ledger format defined in the *Agent Audit Trail* specification (`draft-sharif-agent-audit-trail`) by introducing strict fail-closed action gating, continuations, and a Man-In-The-Middle (MITM) proxy deployment model.
 
-The protocol covers: the required entry subset, canonicalization, hash chaining, storage layout, write ordering, and crucially, the failure semantics that guarantee Architectural Constraint. It does NOT cover: reasoning correctness, authorization, or encryption.
+The protocol covers: the required entry subset, canonicalization, hash chaining, storage layout, write ordering, and the failure semantics that define Architectural Constraint. It does NOT cover: reasoning correctness, authorization, or encryption.
 
 ## 2. Relationship to Prior Art
 
@@ -19,8 +19,8 @@ The core cryptographic primitive—an append-only, hash-chained JSON ledger trac
 This specification acknowledges the Sharif AAT draft as the baseline ledger component and focuses entirely on the **enforcement mechanisms** required to realize *Observable Autonomy* (see the companion `manifesto` repository):
 
 1. **Fail-closed semantics:** The guarantee that an action is never released or executed if its reasoning is not durably persisted.
-2. **Invisible MITM proxy:** A deployment architecture that intercepts standard LLM traffic via `base_url` overrides, requiring zero client-side library integration.
-3. **Streaming continuations:** The `cont` states that prevent action release until a logical reasoning unit has completed.
+2. **MITM proxy:** A deployment architecture that intercepts standard LLM traffic via `base_url` overrides, requiring zero client-side library integration.
+3. **Continuations:** The `cont` states that prevent action release until a logical reasoning unit has completed.
 
 ---
 
@@ -28,7 +28,7 @@ This specification acknowledges the Sharif AAT draft as the baseline ledger comp
 
 - **Entry** — a single JSON object representing one unit of model output.
 - **Ledger** — an ordered sequence of entries, persisted as a JSONL file.
-- **Session** — a contiguous sequence of entries sharing one `sid`. Identified by a ULID.
+- **Session** — a contiguous sequence of entries sharing one `sid`.
 - **Action** — a side-effecting operation (e.g., tool call) emitted by the model.
 - **Canonicalization** — RFC 8785 (JSON Canonicalization Scheme, "JCS").
 - **JCS bytes of X** — the byte sequence produced by applying RFC 8785 to JSON value X.
@@ -49,7 +49,7 @@ Every entry MUST contain:
 |---------|---------|----------------------------------------------------------------------------|
 | `v`     | integer | Protocol version (see §10).                                                 |
 | `seq`   | integer | Monotonic sequence number within the session, starting at 0.               |
-| `sid`   | string  | Session identifier. MUST be a 26-character Crockford-base32 ULID.          |
+| `sid`   | string  | Session identifier; it becomes the file name, so it MUST match `^[A-Za-z0-9_-]{1,64}$`. A ULID is generated when none is supplied. |
 | `ts`    | string  | RFC 3339 UTC timestamp with millisecond precision and `Z` suffix.          |
 | `model` | string  | Model identifier producing this entry.                                     |
 | `in`    | string  | `"sha256:" + lowercase_hex(sha256(JCS_bytes(input)))`. See §10.             |
@@ -63,15 +63,13 @@ Every entry MUST contain:
 |----------------|---------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `cont`         | string        | `"open"` or `"closed"`. See §7. Absence is equivalent to `"closed"`.                                                                                                                                                                                                   |
 | `error`        | object        | Forensic error record. Present only when `act` is `null` due to a schema or processing failure.                                                                                                                                                                         |
-| `think`        | array \| null | Provider extended reasoning tokens, captured verbatim as an array. For Anthropic non-streaming: array of `{type, thinking, signature}` content blocks. For Anthropic streaming: array of `{type, thinking}` blocks — `signature` unavailable in SSE. For Grok non-streaming: single-element array wrapping the raw `reasoning_content` string. For Grok streaming: single-element array wrapping the accumulated reasoning string. For Gemini non-streaming: array of `{thought: true, text}` parts. For Gemini streaming: single-element `{thought: true, text}` array — accumulated across all stream chunks. `null` when the model produced no reasoning trace or the provider does not expose it. |
+| `think`        | array \| null | Provider extended reasoning, captured verbatim as an array. Anthropic: array of `{type, thinking, signature}` content blocks. Grok: single-element array wrapping the raw `reasoning_content` string. Gemini: array of `{thought: true, text}` parts. `null` when the model produced no reasoning trace or the provider does not expose it. |
 | `transparency` | object        | `{"think": bool, "act": bool}` — machine-readable presence flags indicating whether `think` and `act` carry non-null data. Enables downstream analysis without content inspection.                                                                                     |
 | `usage`        | object \| null | Provider-reported token usage. `input_tokens` and `output_tokens` contain exact provider counts when supplied; either MAY be `null`. `raw` is a non-empty array preserving every native usage object observed in the response. `null` means the provider response supplied no usage object. Implementations MUST NOT estimate missing counts. |
 
 Implementations MAY add fields not listed here. Readers MUST ignore unknown fields (forward compatibility).
 
 Provider mappings for `usage` are intentionally narrow: OpenAI-compatible `prompt_tokens` / `completion_tokens`, Anthropic `input_tokens` / `output_tokens`, and Gemini `promptTokenCount` / `candidatesTokenCount`. Provider-specific details such as cached-input, reasoning, thought, and total-token counts remain available under `raw` without lossy normalization.
-
-For streaming responses, usage is captured only when the upstream emits it. The proxy does not modify requests to force optional usage events. Anthropic may report input and output counts in separate `message_start` and `message_delta` events; both raw objects are retained and the latest reported value for each normalized count is used.
 
 ### 4.4 Field constraints
 
@@ -100,7 +98,7 @@ A ledger whose chain does not verify is **invalid**. Implementations MUST refuse
 
 ## 6. The `in` field
 
-`in` records the LLM input that produced this entry's reasoning and action.
+`in` is a hash of the LLM input that produced this entry's reasoning and action. The input itself is not stored in the ledger.
 
 `input` is the JSON value:
 
@@ -118,7 +116,7 @@ The hash is computed once per LLM call, not per entry, and reused for every entr
 
 ---
 
-## 7. Streaming and continuations
+## 7. Continuations
 
 Long reasoning MAY be split across multiple entries.
 
@@ -148,12 +146,11 @@ A conformant implementation MUST organize ledger files as:
 
 ```
 <root>/
-  sessions/
-    <sid>.jsonl
+  <sid>.jsonl
   index.jsonl
 ```
 
-Where `<root>` is an implementation-chosen directory (default name SHOULD be `.harness/`).
+`<root>` is a directory set by the implementation's own configuration (for the proxy: `HARNESS_ROOT` at start). A request MUST NOT be able to choose or change it. In ai-steward deployments it is the `evidence/` folder of the bound ACM scope, and the observed agent MUST NOT be able to write to it.
 
 ### 8.2 Session files
 
@@ -179,12 +176,8 @@ Where `<root>` is an implementation-chosen directory (default name SHOULD be `.h
 ### 8.4 Index lifecycle
 
 - One index entry per session, appended on clean session shutdown.
-- On startup, the implementation MUST enumerate `sessions/`. For every session file with no corresponding index entry, the implementation MUST compute `entry_count` and `last_hash` by reading the session file and append a reconciling index entry.
+- On startup, the implementation MUST enumerate `<root>`. For every session file with no corresponding index entry, the implementation MUST compute `entry_count` and `last_hash` by reading the session file and append a reconciling index entry.
 - The session file is the source of truth that a session existed. The index is derivable and MAY be rebuilt by scanning.
-
-### 8.5 Canonical root (optional)
-
-An implementation MAY accept configuration designating a fixed `<root>` (e.g., a repository's `.harness/` directory) as the canonical ledger location. This is a deployment configuration; it does not change protocol semantics.
 
 ---
 
@@ -211,13 +204,9 @@ A session's `seq` is monotonic for the lifetime of its `sid`, regardless of how 
 
 A session file MUST have at most one writer at any instant. Implementations SHOULD use a file lock (`flock` / `LockFileEx`) to enforce this. Cross-session parallelism is unrestricted.
 
-### 9.5 Streaming ceiling (SSE mode)
+### 9.5 Streaming is refused
 
-When the upstream response carries `Content-Type: text/event-stream`, the implementation SHOULD use a tee architecture: chunks are forwarded to the caller as they arrive, and a single ledger entry is written after the stream closes. In this mode the strict §9.1 guarantee is weakened — the caller receives content before the entry is durably persisted.
-
-This is a documented ceiling, not a protocol violation. The alternative — buffering the full SSE stream before forwarding — preserves fail-closed semantics but prevents real-time streaming, making the proxy unusable in practice. Non-streaming exchanges (buffered mode) retain the strict §9.1 guarantee unchanged.
-
-Implementations in SSE mode MUST log an error if the stream-end ledger write fails, including the `sid` and expected `seq` of the unrecorded entry.
+An implementation MUST refuse streaming requests and MUST NOT forward an event-stream response, because an entry cannot be persisted before a stream is released. The proxy answers a streaming request with HTTP 400 and an event-stream upstream answer with HTTP 502.
 
 ---
 
@@ -277,21 +266,17 @@ The following are explicitly outside the scope of this specification:
 
 ---
 
-## 15. Reference implementations
+## 14. Reference implementation
 
-Two reference implementations are maintained in this repository:
+One reference implementation is maintained in this repository:
 
-### 15.1 Proxy (`proxy-rust/`)
+### 14.1 Proxy (`proxy-rust/`)
 
-A Rust binary implementing the invisible MITM proxy deployment model (§1).
+A Rust binary implementing the MITM proxy deployment model (§1).
 
 **Listens on** `127.0.0.1:8474` by default (override: `HARNESS_LISTEN`).
 
-**Session root resolution** (when `HARNESS_ROOT` is not set):
-1. Walk up from cwd; if a `.git` directory is found, use `<repo-root>/.harness`.
-2. Otherwise use `~/.harness` (POSIX `HOME`, Windows `USERPROFILE`).
-
-When ai-steward manages a session it sets `HARNESS_ROOT` explicitly to the target repository root. The proxy is the sole writer; ai-steward has read-only access.
+**Configuration** is read from the environment once, at proxy start. Requests cannot change the ledger root or the upstream. The session id comes from the `x-harness-session` request header and is validated as in §4.2 (HTTP 400 otherwise); the proxy generates a ULID when the header is absent. `x-harness-*` request headers are not forwarded upstream.
 
 **Routes:**
 
@@ -305,24 +290,23 @@ When ai-steward manages a session it sets `HARNESS_ROOT` explicitly to the targe
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `HARNESS_ROOT` | `.harness/` | Ledger root directory |
-| `HARNESS_ROOT` | *(resolved)* | Session root directory (see resolution order above) |
+| `HARNESS_ROOT` | required; no default | Ledger root directory (§8.1) |
 | `HARNESS_LISTEN` | `127.0.0.1:8474` | Proxy listen address |
 | `UPSTREAM_BASE_URL` | `https://api.openai.com` | OpenAI-compatible upstream base |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Anthropic upstream base |
 | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` | Gemini upstream base |
 
-**Per-entry fields captured:** `think` (provider reasoning tokens; §4.3), `transparency` (§4.3), `act` (tool calls or function calls).
+**Per-entry fields captured:** `think` (provider reasoning tokens; §4.3), `transparency` (§4.3), `act` (tool calls or function calls), `usage` (§4.3).
 
-**Streaming:** SSE responses are forwarded immediately via tee architecture; ledger entry written at stream close. Strict fail-closed semantics (§9.1) are relaxed in SSE mode — see §9.5.
+**Streaming** is refused (§9.5).
 
-- Implements §4 entry format, §5 hash chain, §6 `in` field, §8 storage layout, §9 write semantics.
-- Conformance tier: **L2**.
+- Implements §4 entry format, §5 hash chain (writes the chain; does not verify the whole file before appending), §6 `in` field, §8.2 session files and §9 write semantics.
+- Does not write `cont` entries (§7) or `index.jsonl` (§8.3–8.4), and does not hold a file lock (§9.4).
 - Pre-built binaries (`llm-harness-proxy.exe` / `llm-harness-proxy`) produced by CI at `.github/workflows/build-proxy.yml`.
 
 ---
 
-## 14. Normative references
+## 15. Normative references
 
 - RFC 2119 — Key words for use in RFCs to Indicate Requirement Levels.
 - RFC 3339 — Date and Time on the Internet: Timestamps.

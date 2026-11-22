@@ -1,10 +1,16 @@
-﻿# llm-harness-proxy
+# llm-harness-proxy
 
-A transparent MITM proxy that writes a tamper-evident, hash-chained ledger of every LLM interaction — before the response is released to the caller.
-
-The proxy enforces **Architectural Constraint**: an LLM response cannot reach the client unless its reasoning and actions have been durably persisted. This is a structural guarantee, not a behavioral one.
+A proxy that records each non-streaming chat-completion call in a hash-chained JSONL ledger and releases the response to the caller only after the entry has been written and fsync'd.
 
 The ledger format is specified in [SPEC.md](./SPEC.md).
+
+## What it does and does not do
+
+- Records each call to `/v1/chat/completions`, `/v1/messages` and `/v1beta/models/*` that goes through it. The response (text, reasoning, tool calls, provider-reported usage) is stored; the request is not — only a SHA-256 hash of its canonicalized `system`, `messages` and `tools` (`in`) plus the model name.
+- If the ledger write fails, the response is withheld and the client gets a 500.
+- Streaming is refused: a request with `"stream": true` (or Gemini `:streamGenerateContent`) gets a 400, and an upstream `text/event-stream` answer gets a 502 with nothing forwarded, because a stream cannot be captured before it is released.
+- Entries are hash-chained, which detects accidental or partial edits. It does not stop an actor who can rewrite the whole file, and the ledger is only as independent as the account and host the proxy runs under. The agent being observed must not be able to write to the capture location.
+- Traffic that bypasses the proxy and tool executions on the client side are not captured.
 
 ---
 
@@ -17,20 +23,14 @@ The ledger format is specified in [SPEC.md](./SPEC.md).
 **2. Run the proxy:**
 
 ```sh
-./llm-harness-proxy
+HARNESS_ROOT=/path/to/evidence ./llm-harness-proxy
 ```
 
-The proxy listens on `127.0.0.1:8474` by default (`HARNESS_LISTEN` to override).
+The proxy listens on `127.0.0.1:8474` by default (`HARNESS_LISTEN` to override). Ledger files are written to `<HARNESS_ROOT>/<sid>.jsonl`. The location and the upstream URLs are read from the proxy's own environment at start; requests cannot change them. If `HARNESS_ROOT` is unset, the proxy uses `<git-repo-root>/.harness` for the nearest repo of the working directory, else `~/.harness`.
 
-`HARNESS_ROOT` (the session write location) is resolved in this order:
+When used with **ai-steward**, start the proxy with `HARNESS_ROOT` set to the bound ACM scope's `evidence/` folder.
 
-| Priority | Condition | Session location |
-|---|---|---|
-| 1 | `HARNESS_ROOT` env var is set | `$HARNESS_ROOT/sessions/` |
-| 2 | cwd is inside a git repo | `<repo-root>/.harness/sessions/` |
-| 3 | no git repo found | `~/.harness/sessions/` |
-
-When **ai-steward** manages a project it sets `HARNESS_ROOT` to the target repository root — sessions land inside that repo and can be committed alongside the code. When running standalone (as above), the proxy detects the nearest git repo automatically.
+The session id comes from the optional `x-harness-session` request header and groups the calls of one run into one ledger file. It must match `^[A-Za-z0-9_-]{1,64}$`, otherwise the request is rejected with 400. Without the header a fresh ULID is used.
 
 **3. Point your LLM client at the proxy:**
 
@@ -42,14 +42,14 @@ client = OpenAI(base_url="http://127.0.0.1:8474/v1", api_key="...")
 client = Anthropic(base_url="http://127.0.0.1:8474", api_key="...")
 ```
 
-**4. Each call produces a session file:**
+**4. Each call appends an entry to the session file:**
 
 ```jsonc
-// .harness/sessions/<ulid>.jsonl — one line per turn
+// <HARNESS_ROOT>/<sid>.jsonl — one line per call
 {
   "v": 1, "seq": 0, "sid": "01KRNDE2C2DBE9AWNYPXKGSD7M",
   "ts": "2026-05-15T08:53:17.241Z", "model": "claude-haiku-4-5",
-  "in":   "sha256:faf7bc...",   // SHA-256 of the canonicalized request
+  "in":   "sha256:faf7bc...",   // SHA-256 of the canonicalized {system, messages, tools}
   "prev": "sha256:000000...",   // genesis; subsequent turns chain here
   "think": null,                // extended reasoning tokens (if any)
   "reason": "",                 // model text output
@@ -66,7 +66,7 @@ client = Anthropic(base_url="http://127.0.0.1:8474", api_key="...")
 }
 ```
 
-`usage.raw` preserves the provider's native usage object, including details such as cache or reasoning-token counts. The normalized `input_tokens` and `output_tokens` fields use provider-reported values only; the proxy never estimates missing counts. Streaming usage remains `null` when the upstream does not emit usage events.
+`usage.raw` preserves the provider's native usage object, including details such as cache or reasoning-token counts. The normalized `input_tokens` and `output_tokens` fields use provider-reported values only; the proxy never estimates missing counts.
 
 ---
 
@@ -74,19 +74,21 @@ client = Anthropic(base_url="http://127.0.0.1:8474", api_key="...")
 
 | Provider | Endpoint | Notes |
 |---|---|---|
-| OpenAI / Grok | `/v1/chat/completions` | Streaming + buffered. `UPSTREAM_BASE_URL` to override (default: `https://api.openai.com`). |
-| Anthropic | `/v1/messages` | Streaming + buffered. `ANTHROPIC_BASE_URL` to override (default: `https://api.anthropic.com`). |
-| Gemini | `/v1beta/models/*` | Streaming + buffered. `GEMINI_BASE_URL` to override (default: `https://generativelanguage.googleapis.com`). |
+| OpenAI / Grok | `/v1/chat/completions` | `UPSTREAM_BASE_URL` to override (default: `https://api.openai.com`). |
+| Anthropic | `/v1/messages` | `ANTHROPIC_BASE_URL` to override (default: `https://api.anthropic.com`). |
+| Gemini | `/v1beta/models/*` | `GEMINI_BASE_URL` to override (default: `https://generativelanguage.googleapis.com`). |
 
-The proxy is a dumb pipe: all request headers (including `Authorization` / `x-api-key`) are forwarded verbatim. No credentials are read or stored.
+All request headers (including `Authorization` / `x-api-key`) are forwarded to the upstream except `x-harness-*`. No credentials are read or stored.
 
 ---
 
 ## Environment variables
 
+Read once at proxy start.
+
 | Variable | Default | Description |
 |---|---|---|
-| `HARNESS_ROOT` | *(see below)* | Session root. If unset: git repo root → `~/.harness`. Created if absent. |
+| `HARNESS_ROOT` | required; no default | Folder the ledger files are written to (the ACM scope's `evidence/` folder). Created if absent. The proxy does not start without it. |
 | `HARNESS_LISTEN` | `127.0.0.1:8474` | Address to bind. |
 | `UPSTREAM_BASE_URL` | `https://api.openai.com` | Upstream for `/v1/chat/completions`. |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Upstream for `/v1/messages`. |
@@ -97,17 +99,17 @@ The proxy is a dumb pipe: all request headers (including `Authorization` / `x-ap
 ## How it works
 
 ```
-Client → llm-harness-proxy:8474 → Real LLM API
+Client → llm-harness-proxy:8474 → LLM API
                 ↓
-         .harness/sessions/<ulid>.jsonl
+         <HARNESS_ROOT>/<sid>.jsonl
          (fsync'd before response forwarded)
 ```
 
-Each session is one JSONL file named by a ULID (sortable by creation time). Each line is one turn. Consecutive turns are linked by a SHA-256 hash chain over RFC 8785 canonicalized entries — tampering or reordering any entry breaks the chain.
+Each session is one JSONL file; each line is one call. Consecutive entries are linked by a SHA-256 hash chain over RFC 8785 canonicalized entries, so editing or reordering one entry in the middle breaks the chain.
 
-The `transparency` object records whether `think` and `act` carried content, enabling downstream analysis without content inspection.
+The `transparency` object records whether `think` and `act` carried content.
 
-See [SPEC.md](./SPEC.md) for the full protocol definition (entry format, hash chain, streaming continuations, failure semantics, conformance tiers).
+See [SPEC.md](./SPEC.md) for the protocol definition (entry format, hash chain, failure semantics, conformance tiers).
 
 ---
 
@@ -117,7 +119,7 @@ Requires Rust stable.
 
 ```sh
 cd proxy-rust
-cargo test    # 15 unit tests: ledger integrity, JCS canonicalization, ULID
+cargo test    # 36 unit tests: handlers, ledger integrity, JCS canonicalization, ULID
 cargo build --release
 ```
 
@@ -127,16 +129,16 @@ CI builds and uploads artifacts for Windows x86_64 and Linux x86_64 on every pus
 
 ## Design principles
 
-- **Fail-closed.** If the ledger write fails, the response is withheld. The client sees an error. The LLM cannot act without a record.
-- **Dumb pipe.** The proxy does not interpret, filter, or modify content. It captures what the model sent and what the client sent.
-- **Zero client integration.** One `base_url` change. No SDK wrapping, no library import.
-- **Single binary.** No runtime, no daemon, no configuration file.
+- **Fail-closed.** If the ledger write fails, the response is withheld and the client sees an error.
+- **Dumb pipe.** The proxy does not interpret, filter, or modify content.
+- **One `base_url` change** on the client; no SDK wrapping.
+- **Single binary.** No configuration file.
 
 ---
 
 ## Documentation
 
-- [SPEC.md](./SPEC.md) — Full protocol specification (entry format, hash chain, streaming, failure semantics)
+- [SPEC.md](./SPEC.md) — protocol specification (entry format, hash chain, failure semantics)
 - [docs/AAT-MAPPING.md](./docs/AAT-MAPPING.md) — Field-by-field mapping to IETF Agent Audit Trail (draft-sharif-agent-audit-trail-00)
 
 ---

@@ -6,38 +6,28 @@ use anyhow::Result;
 use axum::{
     body::Body,
     extract::{OriginalUri, Path as PathParam, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::Response,
     routing::post,
-    Router,
+    Json, Router,
 };
 use bytes::Bytes;
-use futures_util::StreamExt as _;
-use ledger::SessionLedger;
-use serde_json::Value;
-use std::{collections::HashMap, path::PathBuf, str::FromStr, sync::Arc};
-use tokio_stream::wrappers::ReceiverStream;
+use serde_json::{json, Value};
+use std::{path::PathBuf, sync::Arc};
 use tracing::{error, info};
 
 const SESSION_HEADER: &str = "x-harness-session";
-const UPSTREAM_HEADER: &str = "x-harness-upstream";
-const ROOT_HEADER: &str = "x-harness-root";
+const STREAM_REFUSED: &str =
+    "streaming is not supported: a response cannot be captured before it is released";
 
-/// Walk up from cwd until a `.git` directory is found. Returns the directory
-/// containing `.git`, i.e. the repository root. Returns `None` if no git repo
-/// is found before reaching the filesystem root.
-fn find_git_root() -> Option<PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        if dir.join(".git").exists() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
+/// Error answer: status plus a JSON body `{"error": {"message": ...}}`.
+type Reject = (StatusCode, Json<Value>);
+
+fn reject(status: StatusCode, message: &str) -> Reject {
+    (status, Json(json!({"error": {"message": message}})))
 }
 
+type Extracted = (String, Option<Value>, Option<Value>);
 #[derive(Clone)]
 struct AppState {
     harness_root: PathBuf,
@@ -57,19 +47,11 @@ async fn main() -> Result<()> {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
         .init();
 
-    // Resolution order:
-    // 1. HARNESS_ROOT env var (explicit — ai-steward sets this)
-    // 2. Git repo root of cwd → <repo>/.harness  (project sessions, committable)
-    // 3. ~/.harness                               (global fallback, no git repo)
-    let harness_root: PathBuf = if let Ok(val) = std::env::var("HARNESS_ROOT") {
-        PathBuf::from(val)
-    } else if let Some(repo_root) = find_git_root() {
-        repo_root.join(".harness")
-    } else {
-        let home = std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".harness")
+    // The capture location comes only from the proxy's own configuration: HARNESS_ROOT is the
+    // evidence folder the ledger files are written to, and there is no default location.
+    let harness_root: PathBuf = match std::env::var("HARNESS_ROOT") {
+        Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
+        _ => anyhow::bail!("HARNESS_ROOT must be set to the evidence folder for the ledger files"),
     };
     let upstream_base = std::env::var("UPSTREAM_BASE_URL")
         .unwrap_or_else(|_| "https://api.openai.com".to_string())
@@ -118,160 +100,63 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Request checks shared by all handlers: valid JSON, no streaming, valid session id.
+fn check_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(Value, String), Reject> {
+    let payload: Value = serde_json::from_slice(body)
+        .map_err(|_| reject(StatusCode::BAD_REQUEST, "request body is not valid JSON"))?;
+    if payload.get("stream") == Some(&Value::Bool(true)) {
+        return Err(reject(StatusCode::BAD_REQUEST, STREAM_REFUSED));
+    }
+    let sid = match headers.get(SESSION_HEADER) {
+        Some(v) => v.to_str().unwrap_or("").to_owned(),
+        None => state.default_session.clone().unwrap_or_else(ulid::new_ulid),
+    };
+    if !ledger::is_valid_sid(&sid) {
+        return Err(reject(
+            StatusCode::BAD_REQUEST,
+            "invalid x-harness-session: expected 1-64 characters from [A-Za-z0-9_-]",
+        ));
+    }
+    Ok((payload, sid))
+}
+
+fn model_of(payload: &Value) -> String {
+    payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
 /// OpenAI-compatible handler — intercept, ledger, release (fail-closed).
 async fn openai_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Response<Body>, StatusCode> {
-    let payload: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    let sid = headers
-        .get(SESSION_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-        .or_else(|| state.default_session.clone())
-        .unwrap_or_else(ulid::new_ulid);
-
-    // Per-request root override: ai-steward sends X-Harness-Root to direct
-    // the session to the target repo's .acm directory.
-    let root: PathBuf = headers
-        .get(ROOT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.harness_root.clone());
-
+) -> Result<Response<Body>, Reject> {
+    let (payload, sid) = check_request(&state, &headers, &body)?;
     let in_hash = ledger::hash_input(
         payload.get("system").and_then(|v| v.as_str()),
         payload.get("messages"),
         payload.get("tools"),
     );
-
-    let target_base = headers
-        .get(UPSTREAM_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(&state.upstream_base)
-        .trim_end_matches('/');
-
-    let upstream_url = format!("{}/v1/chat/completions", target_base);
-    let model = payload
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-
-    let upstream = send_upstream(
-        &state.client,
-        &upstream_url,
+    let url = format!("{}/v1/chat/completions", state.upstream_base);
+    capture_and_release(
+        &state,
+        &url,
         &headers,
         body,
-        &[SESSION_HEADER, UPSTREAM_HEADER, ROOT_HEADER],
+        &sid,
+        &model_of(&payload),
+        &in_hash,
+        extract_openai,
+        extract_openai_usage,
     )
     .await
-    .map_err(|e| {
-        error!("upstream error: {e}");
-        StatusCode::BAD_GATEWAY
-    })?;
-
-    let is_sse = upstream
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.contains("text/event-stream"))
-        .unwrap_or(false);
-
-    if is_sse {
-        // Streaming path: tee chunks to client as they arrive, write ledger at stream end.
-        // Fail-closed guarantee weakened for streaming: chunks already forwarded before ledger write.
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, reqwest::Error>>(64);
-        let root_task = root.clone();
-        let sid_task = sid.clone();
-        let model_task = model.clone();
-        let in_hash_task = in_hash.clone();
-        tokio::spawn(async move {
-            let mut stream = upstream.bytes_stream();
-            let mut buf: Vec<u8> = Vec::new();
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(chunk) => {
-                        buf.extend_from_slice(&chunk);
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        break;
-                    }
-                }
-            }
-            let (reason, think, act) = accumulate_sse_openai(&buf);
-            let usage = accumulate_sse_openai_usage(&buf);
-            let has_think = think.is_some();
-            let has_act = act.is_some();
-            match SessionLedger::append_entry(
-                &root_task,
-                &sid_task,
-                &model_task,
-                &in_hash_task,
-                has_think,
-                think.as_ref(),
-                has_act,
-                act.as_ref(),
-                usage.as_ref(),
-                &reason,
-            ) {
-                Ok(entry) => info!("stream ledger: sid={} seq={}", sid_task, entry.seq),
-                Err(e) => error!("stream ledger write failed — stream unrecorded: {e}"),
-            }
-        });
-        let mut res = Response::new(Body::from_stream(ReceiverStream::new(rx)));
-        *res.status_mut() = StatusCode::OK;
-        res.headers_mut().insert(
-            HeaderName::from_str("x-harness-session").unwrap(),
-            HeaderValue::from_str(&sid).unwrap(),
-        );
-        Ok(res)
-    } else {
-        // Buffered path: fail-closed guarantee intact.
-        let res_bytes = upstream.bytes().await.map_err(|e| {
-            error!("upstream read error: {e}");
-            StatusCode::BAD_GATEWAY
-        })?;
-        let (reason, think, act) = extract_openai(&res_bytes);
-        let usage = extract_openai_usage(&res_bytes);
-        let entry = SessionLedger::append_entry(
-            &root,
-            &sid,
-            &model,
-            &in_hash,
-            think.is_some(),
-            think.as_ref(),
-            act.is_some(),
-            act.as_ref(),
-            usage.as_ref(),
-            &reason,
-        )
-        .map_err(|e| {
-            error!("ledger write failed — withholding response: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-        let mut res = Response::new(Body::from(res_bytes));
-        *res.status_mut() = StatusCode::OK;
-        res.headers_mut().insert(
-            HeaderName::from_str("x-harness-session").unwrap(),
-            HeaderValue::from_str(&sid).unwrap(),
-        );
-        res.headers_mut().insert(
-            HeaderName::from_str("x-harness-seq").unwrap(),
-            HeaderValue::from_str(&entry.seq.to_string()).unwrap(),
-        );
-        res.headers_mut().insert(
-            HeaderName::from_str("x-harness-prev").unwrap(),
-            HeaderValue::from_str(&entry.prev).unwrap(),
-        );
-        Ok(res)
-    }
 }
 
 /// Anthropic-compatible handler.
@@ -279,24 +164,8 @@ async fn anthropic_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Response<Body>, StatusCode> {
-    let payload: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    let sid = headers
-        .get(SESSION_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-        .or_else(|| state.default_session.clone())
-        .unwrap_or_else(ulid::new_ulid);
-
-    // Per-request root override: ai-steward sends X-Harness-Root to direct
-    // the session to the target repo's .acm directory.
-    let root: PathBuf = headers
-        .get(ROOT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.harness_root.clone());
-
+) -> Result<Response<Body>, Reject> {
+    let (payload, sid) = check_request(&state, &headers, &body)?;
     let system_str;
     let system = match payload.get("system") {
         Some(Value::String(s)) => Some(s.as_str()),
@@ -306,34 +175,43 @@ async fn anthropic_handler(
         }
         None => None,
     };
-
     let in_hash = ledger::hash_input(system, payload.get("messages"), payload.get("tools"));
-
-    let target_base = headers
-        .get(UPSTREAM_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(&state.anthropic_base)
-        .trim_end_matches('/');
-
-    let upstream_url = format!("{}/v1/messages", target_base);
-    let model = payload
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-
-    let upstream = send_upstream(
-        &state.client,
-        &upstream_url,
+    let url = format!("{}/v1/messages", state.anthropic_base);
+    capture_and_release(
+        &state,
+        &url,
         &headers,
         body,
-        &[SESSION_HEADER, UPSTREAM_HEADER, ROOT_HEADER],
+        &sid,
+        &model_of(&payload),
+        &in_hash,
+        extract_anthropic,
+        extract_anthropic_usage,
     )
     .await
-    .map_err(|e| {
-        error!("upstream error: {e}");
-        StatusCode::BAD_GATEWAY
-    })?;
+}
+
+/// Forward the request, buffer the whole answer, write the ledger entry, and only
+/// then release the answer to the client (fail-closed). An event-stream answer is
+/// never forwarded.
+#[allow(clippy::too_many_arguments)]
+async fn capture_and_release(
+    state: &AppState,
+    url: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    sid: &str,
+    model: &str,
+    in_hash: &str,
+    extract: fn(&[u8]) -> Extracted,
+    extract_usage: fn(&[u8]) -> Option<Value>,
+) -> Result<Response<Body>, Reject> {
+    let upstream = send_upstream(&state.client, url, headers, body)
+        .await
+        .map_err(|e| {
+            error!("upstream error: {e}");
+            reject(StatusCode::BAD_GATEWAY, "upstream request failed")
+        })?;
 
     let is_sse = upstream
         .headers()
@@ -341,116 +219,63 @@ async fn anthropic_handler(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.contains("text/event-stream"))
         .unwrap_or(false);
-
     if is_sse {
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, reqwest::Error>>(64);
-        let root_task = root.clone();
-        let sid_task = sid.clone();
-        let model_task = model.clone();
-        let in_hash_task = in_hash.clone();
-        tokio::spawn(async move {
-            let mut stream = upstream.bytes_stream();
-            let mut buf: Vec<u8> = Vec::new();
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(chunk) => {
-                        buf.extend_from_slice(&chunk);
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        break;
-                    }
-                }
-            }
-            let (reason, think, act) = accumulate_sse_anthropic(&buf);
-            let usage = accumulate_sse_anthropic_usage(&buf);
-            let has_think = think.is_some();
-            let has_act = act.is_some();
-            match SessionLedger::append_entry(
-                &root_task,
-                &sid_task,
-                &model_task,
-                &in_hash_task,
-                has_think,
-                think.as_ref(),
-                has_act,
-                act.as_ref(),
-                usage.as_ref(),
-                &reason,
-            ) {
-                Ok(entry) => info!("stream ledger: sid={} seq={}", sid_task, entry.seq),
-                Err(e) => error!("stream ledger write failed — stream unrecorded: {e}"),
-            }
-        });
-        let mut res = Response::new(Body::from_stream(ReceiverStream::new(rx)));
-        *res.status_mut() = StatusCode::OK;
-        res.headers_mut().insert(
-            HeaderName::from_str("x-harness-session").unwrap(),
-            HeaderValue::from_str(&sid).unwrap(),
-        );
-        Ok(res)
-    } else {
-        let res_bytes = upstream.bytes().await.map_err(|e| {
-            error!("upstream read error: {e}");
-            StatusCode::BAD_GATEWAY
-        })?;
-        let (reason, think, act) = extract_anthropic(&res_bytes);
-        let usage = extract_anthropic_usage(&res_bytes);
-        let entry = SessionLedger::append_entry(
-            &root,
-            &sid,
-            &model,
-            &in_hash,
-            think.is_some(),
-            think.as_ref(),
-            act.is_some(),
-            act.as_ref(),
-            usage.as_ref(),
-            &reason,
-        )
-        .map_err(|e| {
-            error!("ledger write failed — withholding response: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-        let mut res = Response::new(Body::from(res_bytes));
-        *res.status_mut() = StatusCode::OK;
-        res.headers_mut().insert(
-            HeaderName::from_str("x-harness-session").unwrap(),
-            HeaderValue::from_str(&sid).unwrap(),
-        );
-        res.headers_mut().insert(
-            HeaderName::from_str("x-harness-seq").unwrap(),
-            HeaderValue::from_str(&entry.seq.to_string()).unwrap(),
-        );
-        Ok(res)
+        return Err(reject(
+            StatusCode::BAD_GATEWAY,
+            "upstream answered with an event stream; nothing was forwarded",
+        ));
     }
+
+    let res_bytes = upstream.bytes().await.map_err(|e| {
+        error!("upstream read error: {e}");
+        reject(StatusCode::BAD_GATEWAY, "upstream response could not be read")
+    })?;
+    let (reason, think, act) = extract(&res_bytes);
+    let usage = extract_usage(&res_bytes);
+    let entry = ledger::SessionLedger::append_entry(
+        &state.harness_root,
+        sid,
+        model,
+        in_hash,
+        think.is_some(),
+        think.as_ref(),
+        act.is_some(),
+        act.as_ref(),
+        usage.as_ref(),
+        &reason,
+    )
+    .map_err(|e| {
+        error!("ledger write failed — withholding response: {e}");
+        reject(StatusCode::INTERNAL_SERVER_ERROR, "ledger write failed; response withheld")
+    })?;
+    let mut res = Response::new(Body::from(res_bytes));
+    *res.status_mut() = StatusCode::OK;
+    let h = res.headers_mut();
+    h.insert(SESSION_HEADER, HeaderValue::from_str(sid).unwrap());
+    h.insert("x-harness-seq", HeaderValue::from(entry.seq));
+    h.insert("x-harness-prev", HeaderValue::from_str(&entry.prev).unwrap());
+    Ok(res)
 }
 
-/// Forward request to upstream, stripping harness-specific headers.
-/// Returns the raw reqwest::Response so the caller can inspect headers
-/// before deciding whether to buffer or stream the body.
+/// Forward request to upstream, dropping the harness's own `x-harness-*` headers.
 async fn send_upstream(
     client: &reqwest::Client,
     url: &str,
     headers: &HeaderMap,
     body: Bytes,
-    strip: &[&str],
 ) -> Result<reqwest::Response> {
     let mut req = client.post(url).body(body);
     for (k, v) in headers.iter() {
-        let name = k.as_str().to_lowercase();
-        if name == "host" || name == "content-length" || strip.contains(&name.as_str()) {
+        let name = k.as_str();
+        if name == "host" || name == "content-length" || name.starts_with("x-harness-") {
             continue;
         }
-        req = req.header(k.as_str(), v.as_bytes());
+        req = req.header(name, v.as_bytes());
     }
     Ok(req.send().await?)
 }
 
-fn extract_openai(bytes: &[u8]) -> (String, Option<Value>, Option<Value>) {
+fn extract_openai(bytes: &[u8]) -> Extracted {
     let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
         return (String::new(), None, None);
     };
@@ -498,35 +323,7 @@ fn extract_openai_usage(bytes: &[u8]) -> Option<Value> {
     )
 }
 
-fn accumulate_sse_openai_usage(buf: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(buf).unwrap_or("");
-    let mut raw = Vec::new();
-    let mut input_tokens = None;
-    let mut output_tokens = None;
-    for line in text.lines() {
-        let Some(data) = line.strip_prefix("data: ") else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-        let Some(usage) = v.get("usage").filter(|usage| !usage.is_null()) else {
-            continue;
-        };
-        input_tokens = usage
-            .get("prompt_tokens")
-            .and_then(Value::as_u64)
-            .or(input_tokens);
-        output_tokens = usage
-            .get("completion_tokens")
-            .and_then(Value::as_u64)
-            .or(output_tokens);
-        raw.push(usage.clone());
-    }
-    captured_usage(input_tokens, output_tokens, raw)
-}
-
-fn extract_anthropic(bytes: &[u8]) -> (String, Option<Value>, Option<Value>) {
+fn extract_anthropic(bytes: &[u8]) -> Extracted {
     let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
         return (String::new(), None, None);
     };
@@ -572,202 +369,7 @@ fn extract_anthropic_usage(bytes: &[u8]) -> Option<Value> {
     )
 }
 
-fn accumulate_sse_anthropic_usage(buf: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(buf).unwrap_or("");
-    let mut raw = Vec::new();
-    let mut input_tokens = None;
-    let mut output_tokens = None;
-    for line in text.lines() {
-        let Some(data) = line.strip_prefix("data: ") else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-        let usage = match v["type"].as_str() {
-            Some("message_start") => v["message"].get("usage"),
-            Some("message_delta") => v.get("usage"),
-            _ => None,
-        };
-        let Some(usage) = usage.filter(|usage| !usage.is_null()) else {
-            continue;
-        };
-        input_tokens = usage
-            .get("input_tokens")
-            .and_then(Value::as_u64)
-            .or(input_tokens);
-        output_tokens = usage
-            .get("output_tokens")
-            .and_then(Value::as_u64)
-            .or(output_tokens);
-        raw.push(usage.clone());
-    }
-    captured_usage(input_tokens, output_tokens, raw)
-}
-
-/// Accumulate reasoning/text/tool content from an OpenAI SSE stream buffer.
-/// Tool call inputs arrive as `arguments` delta fragments across multiple events,
-/// keyed by `tool_calls[*].index`. Reconstructs full tool call array.
-fn accumulate_sse_openai(buf: &[u8]) -> (String, Option<Value>, Option<Value>) {
-    let text = std::str::from_utf8(buf).unwrap_or("");
-    let mut reason = String::new();
-    let mut thinking = String::new();
-    // index -> (id, name, accumulated_arguments_string)
-    let mut tool_calls: HashMap<usize, (String, String, String)> = HashMap::new();
-
-    for line in text.lines() {
-        if let Some(data) = line.strip_prefix("data: ") {
-            if data.trim() == "[DONE]" {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                let delta = &v["choices"][0]["delta"];
-                if let Some(c) = delta["content"].as_str() {
-                    reason.push_str(c);
-                }
-                // Grok-style streaming reasoning_content
-                if let Some(r) = delta["reasoning_content"].as_str() {
-                    thinking.push_str(r);
-                }
-                if let Some(tcs) = delta["tool_calls"].as_array() {
-                    for tc in tcs {
-                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                        let entry = tool_calls
-                            .entry(idx)
-                            .or_insert_with(|| (String::new(), String::new(), String::new()));
-                        if let Some(id) = tc["id"].as_str() {
-                            if entry.0.is_empty() {
-                                entry.0 = id.to_string();
-                            }
-                        }
-                        if let Some(name) = tc["function"]["name"].as_str() {
-                            if entry.1.is_empty() {
-                                entry.1 = name.to_string();
-                            }
-                        }
-                        if let Some(args) = tc["function"]["arguments"].as_str() {
-                            entry.2.push_str(args);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Wrapped in a single-element array for consistent array|null shape across all providers.
-    let think = if thinking.is_empty() {
-        None
-    } else {
-        Some(Value::Array(vec![Value::String(thinking)]))
-    };
-    let act = if tool_calls.is_empty() {
-        None
-    } else {
-        let mut sorted: Vec<_> = tool_calls.into_iter().collect();
-        sorted.sort_by_key(|(idx, _)| *idx);
-        let arr: Vec<Value> = sorted
-            .into_iter()
-            .map(|(_, (id, name, args))| {
-                let arguments = serde_json::from_str::<Value>(&args).unwrap_or(Value::String(args));
-                serde_json::json!({
-                    "id": id,
-                    "type": "function",
-                    "function": { "name": name, "arguments": arguments }
-                })
-            })
-            .collect();
-        Some(Value::Array(arr))
-    };
-    (reason, think, act)
-}
-
-/// Accumulate reasoning/text/tool content from an Anthropic SSE stream buffer.
-/// `input_json_delta` events carry partial JSON fragments for tool inputs;
-/// we accumulate them per content-block index and parse the full JSON at stream end.
-fn accumulate_sse_anthropic(buf: &[u8]) -> (String, Option<Value>, Option<Value>) {
-    let text = std::str::from_utf8(buf).unwrap_or("");
-    let mut reason = String::new();
-    let mut thinking = String::new();
-    // content block index -> (block Value from content_block_start, accumulated input JSON string)
-    let mut tool_blocks: HashMap<usize, (Value, String)> = HashMap::new();
-
-    for line in text.lines() {
-        if let Some(data) = line.strip_prefix("data: ") {
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                match v["type"].as_str() {
-                    Some("content_block_delta") => {
-                        let idx = v["index"].as_u64().unwrap_or(0) as usize;
-                        match v["delta"]["type"].as_str() {
-                            Some("text_delta") => {
-                                if let Some(t) = v["delta"]["text"].as_str() {
-                                    reason.push_str(t);
-                                }
-                            }
-                            Some("thinking_delta") => {
-                                if let Some(t) = v["delta"]["thinking"].as_str() {
-                                    thinking.push_str(t);
-                                }
-                            }
-                            Some("input_json_delta") => {
-                                if let Some(entry) = tool_blocks.get_mut(&idx) {
-                                    if let Some(partial) = v["delta"]["partial_json"].as_str() {
-                                        entry.1.push_str(partial);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some("content_block_start") => {
-                        if v["content_block"]["type"].as_str() == Some("tool_use") {
-                            let idx = v["index"].as_u64().unwrap_or(0) as usize;
-                            tool_blocks.insert(idx, (v["content_block"].clone(), String::new()));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    // Stored as a minimal block array matching non-streaming shape; signature unavailable in SSE.
-    let think = if thinking.is_empty() {
-        None
-    } else {
-        Some(Value::Array(vec![
-            serde_json::json!({"type": "thinking", "thinking": thinking}),
-        ]))
-    };
-    let act = if tool_blocks.is_empty() {
-        None
-    } else {
-        let mut sorted: Vec<_> = tool_blocks.into_iter().collect();
-        sorted.sort_by_key(|(idx, _)| *idx);
-        let blocks: Vec<Value> = sorted
-            .into_iter()
-            .map(|(_, (mut block, input_str))| {
-                let input = if input_str.is_empty() {
-                    Value::Object(serde_json::Map::new())
-                } else {
-                    serde_json::from_str::<Value>(&input_str).unwrap_or(Value::String(input_str))
-                };
-                if let Value::Object(ref mut map) = block {
-                    map.insert("input".to_string(), input);
-                }
-                block
-            })
-            .collect();
-        if blocks.len() == 1 {
-            blocks.into_iter().next()
-        } else {
-            Some(Value::Array(blocks))
-        }
-    };
-    (reason, think, act)
-}
-
 /// Gemini-compatible handler. Route: /v1beta/models/*model
-/// Covers both :generateContent (buffered) and :streamGenerateContent (SSE).
 /// Query string (e.g. ?alt=sse) is forwarded verbatim via OriginalUri.
 async fn gemini_handler(
     State(state): State<Arc<AppState>>,
@@ -775,23 +377,11 @@ async fn gemini_handler(
     OriginalUri(original_uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Response<Body>, StatusCode> {
-    let payload: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    let sid = headers
-        .get(SESSION_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-        .or_else(|| state.default_session.clone())
-        .unwrap_or_else(ulid::new_ulid);
-
-    // Per-request root override: ai-steward sends X-Harness-Root to direct
-    // the session to the target repo's .acm directory.
-    let root: PathBuf = headers
-        .get(ROOT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.harness_root.clone());
+) -> Result<Response<Body>, Reject> {
+    if model_path.ends_with(":streamGenerateContent") {
+        return Err(reject(StatusCode::BAD_REQUEST, STREAM_REFUSED));
+    }
+    let (payload, sid) = check_request(&state, &headers, &body)?;
 
     // Gemini uses systemInstruction for system prompt; contents for messages.
     let system_str;
@@ -804,7 +394,7 @@ async fn gemini_handler(
     };
     let in_hash = ledger::hash_input(system, payload.get("contents"), payload.get("tools"));
 
-    // Forward full path + query string so ?alt=sse reaches the Gemini endpoint.
+    // Forward full path + query string.
     let upstream_url = format!(
         "{}{}",
         state.gemini_base,
@@ -814,123 +404,23 @@ async fn gemini_handler(
             .unwrap_or("/")
     );
     // Strip method suffix for clean model name in the ledger.
-    let model = model_path
-        .trim_end_matches(":streamGenerateContent")
-        .trim_end_matches(":generateContent")
-        .to_string();
+    let model = model_path.trim_end_matches(":generateContent");
 
-    let upstream = send_upstream(
-        &state.client,
+    capture_and_release(
+        &state,
         &upstream_url,
         &headers,
         body,
-        &[SESSION_HEADER, UPSTREAM_HEADER, ROOT_HEADER],
+        &sid,
+        model,
+        &in_hash,
+        extract_gemini,
+        extract_gemini_usage,
     )
     .await
-    .map_err(|e| {
-        error!("upstream error: {e}");
-        StatusCode::BAD_GATEWAY
-    })?;
-
-    let is_sse = upstream
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.contains("text/event-stream"))
-        .unwrap_or(false);
-
-    if is_sse {
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, reqwest::Error>>(64);
-        let root_task = root.clone();
-        let sid_task = sid.clone();
-        let model_task = model.clone();
-        let in_hash_task = in_hash.clone();
-        tokio::spawn(async move {
-            let mut stream = upstream.bytes_stream();
-            let mut buf: Vec<u8> = Vec::new();
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(chunk) => {
-                        buf.extend_from_slice(&chunk);
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        break;
-                    }
-                }
-            }
-            let (reason, think, act) = accumulate_sse_gemini(&buf);
-            let usage = accumulate_sse_gemini_usage(&buf);
-            let has_think = think.is_some();
-            let has_act = act.is_some();
-            match SessionLedger::append_entry(
-                &root_task,
-                &sid_task,
-                &model_task,
-                &in_hash_task,
-                has_think,
-                think.as_ref(),
-                has_act,
-                act.as_ref(),
-                usage.as_ref(),
-                &reason,
-            ) {
-                Ok(entry) => info!("stream ledger: sid={} seq={}", sid_task, entry.seq),
-                Err(e) => error!("stream ledger write failed — stream unrecorded: {e}"),
-            }
-        });
-        let mut res = Response::new(Body::from_stream(ReceiverStream::new(rx)));
-        *res.status_mut() = StatusCode::OK;
-        res.headers_mut().insert(
-            HeaderName::from_str("x-harness-session").unwrap(),
-            HeaderValue::from_str(&sid).unwrap(),
-        );
-        Ok(res)
-    } else {
-        let res_bytes = upstream.bytes().await.map_err(|e| {
-            error!("upstream read error: {e}");
-            StatusCode::BAD_GATEWAY
-        })?;
-        let (reason, think, act) = extract_gemini(&res_bytes);
-        let usage = extract_gemini_usage(&res_bytes);
-        let entry = SessionLedger::append_entry(
-            &root,
-            &sid,
-            &model,
-            &in_hash,
-            think.is_some(),
-            think.as_ref(),
-            act.is_some(),
-            act.as_ref(),
-            usage.as_ref(),
-            &reason,
-        )
-        .map_err(|e| {
-            error!("ledger write failed — withholding response: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-        let mut res = Response::new(Body::from(res_bytes));
-        *res.status_mut() = StatusCode::OK;
-        res.headers_mut().insert(
-            HeaderName::from_str("x-harness-session").unwrap(),
-            HeaderValue::from_str(&sid).unwrap(),
-        );
-        res.headers_mut().insert(
-            HeaderName::from_str("x-harness-seq").unwrap(),
-            HeaderValue::from_str(&entry.seq.to_string()).unwrap(),
-        );
-        res.headers_mut().insert(
-            HeaderName::from_str("x-harness-prev").unwrap(),
-            HeaderValue::from_str(&entry.prev).unwrap(),
-        );
-        Ok(res)
-    }
 }
 
-fn extract_gemini(bytes: &[u8]) -> (String, Option<Value>, Option<Value>) {
+fn extract_gemini(bytes: &[u8]) -> Extracted {
     let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
         return (String::new(), None, None);
     };
@@ -974,90 +464,58 @@ fn extract_gemini_usage(bytes: &[u8]) -> Option<Value> {
     )
 }
 
-fn accumulate_sse_gemini_usage(buf: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(buf).unwrap_or("");
-    let mut raw = Vec::new();
-    let mut input_tokens = None;
-    let mut output_tokens = None;
-    for line in text.lines() {
-        let Some(data) = line.strip_prefix("data: ") else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-        let Some(usage) = v.get("usageMetadata").filter(|usage| !usage.is_null()) else {
-            continue;
-        };
-        input_tokens = usage
-            .get("promptTokenCount")
-            .and_then(Value::as_u64)
-            .or(input_tokens);
-        output_tokens = usage
-            .get("candidatesTokenCount")
-            .and_then(Value::as_u64)
-            .or(output_tokens);
-        raw.push(usage.clone());
-    }
-    captured_usage(input_tokens, output_tokens, raw)
-}
-
-/// Accumulate from Gemini SSE stream. Each data: line is a complete
-/// GenerateContentResponse chunk — accumulate parts across all chunks.
-fn accumulate_sse_gemini(buf: &[u8]) -> (String, Option<Value>, Option<Value>) {
-    let text = std::str::from_utf8(buf).unwrap_or("");
-    let mut reason = String::new();
-    let mut thinking = String::new();
-    let mut fn_call_blocks: Vec<Value> = Vec::new();
-
-    for line in text.lines() {
-        if let Some(data) = line.strip_prefix("data: ") {
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
-                    for part in parts {
-                        if part["thought"].as_bool() == Some(true) {
-                            if let Some(t) = part["text"].as_str() {
-                                thinking.push_str(t);
-                            }
-                        } else if let Some(fc) = part.get("functionCall").filter(|v| !v.is_null()) {
-                            fn_call_blocks.push(fc.clone());
-                        } else if let Some(t) = part["text"].as_str() {
-                            reason.push_str(t);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Stored as a single thought-part array matching non-streaming shape; accumulated across all chunks.
-    let think = if thinking.is_empty() {
-        None
-    } else {
-        Some(Value::Array(vec![
-            serde_json::json!({"thought": true, "text": thinking}),
-        ]))
-    };
-    let act = match fn_call_blocks.len() {
-        0 => None,
-        1 => fn_call_blocks.into_iter().next(),
-        _ => Some(Value::Array(fn_call_blocks)),
-    };
-    (reason, think, act)
-}
-
 #[cfg(test)]
 mod extraction_tests {
     use super::*;
     use serde_json::json;
 
-    /// Build a minimal SSE byte buffer from a slice of JSON event values.
-    fn sse(events: &[Value]) -> Vec<u8> {
-        events
-            .iter()
-            .map(|e| format!("data: {}\n", serde_json::to_string(e).unwrap()))
-            .collect::<String>()
-            .into_bytes()
+    /// Serve `app` on an ephemeral port; returns its base URL.
+    async fn spawn_upstream(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
+        let base = format!("http://{}", listener.local_addr().expect("local address"));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve upstream");
+        });
+        base
+    }
+
+    fn temp_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "harness-handler-{label}-{}-{}",
+            std::process::id(),
+            ulid::new_ulid()
+        ))
+    }
+
+    fn test_state(root: &PathBuf, upstream_base: String) -> Arc<AppState> {
+        Arc::new(AppState {
+            harness_root: root.clone(),
+            upstream_base: upstream_base.clone(),
+            anthropic_base: upstream_base.clone(),
+            gemini_base: upstream_base,
+            client: reqwest::Client::new(),
+            default_session: None,
+        })
+    }
+
+    fn session_headers(sid: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(SESSION_HEADER, HeaderValue::from_str(sid).expect("header"));
+        headers
+    }
+
+    fn chat_body(extra: Value) -> Bytes {
+        let mut body = json!({"model": "test-model", "messages": [{"role": "user", "content": "Test"}]});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        Bytes::from(body.to_string())
+    }
+
+    fn read_entry(root: &PathBuf, sid: &str) -> Value {
+        let content =
+            std::fs::read_to_string(root.join(format!("{sid}.jsonl"))).expect("read ledger");
+        serde_json::from_str(content.trim()).expect("parse ledger entry")
     }
 
     #[tokio::test]
@@ -1076,45 +534,16 @@ mod extraction_tests {
                 }))
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind upstream");
-        let upstream_base = format!("http://{}", listener.local_addr().expect("local address"));
-        let server = tokio::spawn(async move {
-            axum::serve(listener, upstream).await.expect("serve upstream");
-        });
-
-        let harness_root = std::env::temp_dir().join(format!(
-            "harness-handler-{}-{}",
-            std::process::id(),
-            ulid::new_ulid()
-        ));
+        let root = temp_root("usage");
         let sid = "01KTESTUSAGE00000000000000";
-        let state = Arc::new(AppState {
-            harness_root: harness_root.clone(),
-            upstream_base,
-            anthropic_base: String::new(),
-            gemini_base: String::new(),
-            client: reqwest::Client::new(),
-            default_session: None,
-        });
-        let mut headers = HeaderMap::new();
-        headers.insert(SESSION_HEADER, HeaderValue::from_static(sid));
-        let body = Bytes::from(
-            json!({"model": "test-model", "messages": [{"role": "user", "content": "Test"}]})
-                .to_string(),
-        );
+        let state = test_state(&root, spawn_upstream(upstream).await);
 
-        let response = openai_handler(State(state), headers, body)
+        let response = openai_handler(State(state), session_headers(sid), chat_body(json!({})))
             .await
             .expect("handler response");
         assert_eq!(response.status(), StatusCode::OK);
 
-        let content = std::fs::read_to_string(
-            harness_root.join("sessions").join(format!("{sid}.jsonl")),
-        )
-        .expect("read ledger");
-        let entry: Value = serde_json::from_str(content.trim()).expect("parse ledger entry");
+        let entry = read_entry(&root, sid);
         assert_eq!(entry["seq"], 0);
         assert_eq!(entry["usage"]["input_tokens"], 377);
         assert_eq!(entry["usage"]["output_tokens"], 61);
@@ -1122,82 +551,107 @@ mod extraction_tests {
             entry["usage"]["raw"][0]["completion_tokens_details"]["reasoning_tokens"],
             19
         );
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(harness_root);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn openai_sse_handler_forwards_stream_and_persists_usage() {
-        let sse_body = concat!(
-            "data: {\"choices\":[{\"delta\":{\"content\":\"Streamed answer\"}}]}\n\n",
-            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":610,\"completion_tokens\":73,\"total_tokens\":683}}\n\n",
-            "data: [DONE]\n\n"
-        );
+    async fn streaming_request_is_refused_and_nothing_is_written() {
+        let root = temp_root("stream");
+        // Unreachable upstream: a refused request must not be forwarded at all.
+        let state = test_state(&root, "http://127.0.0.1:1".to_string());
+        let sid = "01KTESTSTREAM0000000000000";
+        let stream = json!({"stream": true});
+
+        let err = openai_handler(State(state.clone()), session_headers(sid), chat_body(stream.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1 .0["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("streaming is not supported"));
+
+        let err = anthropic_handler(State(state.clone()), session_headers(sid), chat_body(stream))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let err = gemini_handler(
+            State(state),
+            PathParam("gemini-x:streamGenerateContent".to_string()),
+            OriginalUri(axum::http::Uri::from_static(
+                "/v1beta/models/gemini-x:streamGenerateContent",
+            )),
+            session_headers(sid),
+            chat_body(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        assert!(!root.exists(), "nothing may be written for a refused request");
+    }
+
+    #[tokio::test]
+    async fn event_stream_answer_is_not_forwarded() {
         let upstream = Router::new().route(
             "/v1/chat/completions",
-            post(move || async move {
+            post(|| async {
                 Response::builder()
                     .header("content-type", "text/event-stream")
-                    .body(Body::from(sse_body))
+                    .body(Body::from("data: {}\n\n"))
                     .expect("SSE response")
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let root = temp_root("sse");
+        let state = test_state(&root, spawn_upstream(upstream).await);
+
+        let err = openai_handler(State(state), session_headers("s1"), chat_body(json!({})))
             .await
-            .expect("bind upstream");
-        let upstream_base = format!("http://{}", listener.local_addr().expect("local address"));
-        let server = tokio::spawn(async move {
-            axum::serve(listener, upstream).await.expect("serve upstream");
-        });
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+        assert!(!root.exists());
+    }
 
-        let harness_root = std::env::temp_dir().join(format!(
-            "harness-sse-handler-{}-{}",
-            std::process::id(),
-            ulid::new_ulid()
-        ));
-        let sid = "01KTESTSTREAM0000000000000";
-        let state = Arc::new(AppState {
-            harness_root: harness_root.clone(),
-            upstream_base,
-            anthropic_base: String::new(),
-            gemini_base: String::new(),
-            client: reqwest::Client::new(),
-            default_session: None,
-        });
-        let mut headers = HeaderMap::new();
-        headers.insert(SESSION_HEADER, HeaderValue::from_static(sid));
-        let body = Bytes::from(
-            json!({
-                "model": "test-model",
-                "stream": true,
-                "messages": [{"role": "user", "content": "Test"}]
-            })
-            .to_string(),
+    #[tokio::test]
+    async fn invalid_session_ids_are_refused() {
+        let root = temp_root("badsid");
+        let state = test_state(&root, "http://127.0.0.1:1".to_string());
+        let too_long = "a".repeat(65);
+        for sid in ["..\\x", "../x", "a/b", "", "a.b", too_long.as_str()] {
+            let err = openai_handler(State(state.clone()), session_headers(sid), chat_body(json!({})))
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "sid {sid:?}");
+        }
+        assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn root_and_upstream_headers_are_ignored_and_not_forwarded() {
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap| async move {
+                let leaked = headers.keys().any(|k| k.as_str().starts_with("x-harness-"));
+                axum::Json(json!({"choices": [{"message": {"content": if leaked { "LEAKED" } else { "ok" }}}]}))
+            }),
         );
+        let root = temp_root("root");
+        let other = temp_root("other");
+        let state = test_state(&root, spawn_upstream(upstream).await);
+        let sid = "client-run_1";
+        let mut headers = session_headers(sid);
+        headers.insert("x-harness-root", HeaderValue::from_str(other.to_str().unwrap()).unwrap());
+        headers.insert("x-harness-upstream", HeaderValue::from_static("http://127.0.0.1:1"));
 
-        let response = openai_handler(State(state), headers, body)
+        let response = openai_handler(State(state), headers, chat_body(json!({})))
             .await
             .expect("handler response");
         assert_eq!(response.status(), StatusCode::OK);
-        let forwarded = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("consume forwarded stream");
-        assert_eq!(forwarded.as_ref(), sse_body.as_bytes());
 
-        let content = std::fs::read_to_string(
-            harness_root.join("sessions").join(format!("{sid}.jsonl")),
-        )
-        .expect("read ledger");
-        let entry: Value = serde_json::from_str(content.trim()).expect("parse ledger entry");
-        assert_eq!(entry["seq"], 0);
-        assert_eq!(entry["reason"], "Streamed answer");
-        assert_eq!(entry["usage"]["input_tokens"], 610);
-        assert_eq!(entry["usage"]["output_tokens"], 73);
-        assert_eq!(entry["usage"]["raw"][0]["total_tokens"], 683);
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(harness_root);
+        assert_eq!(read_entry(&root, sid)["reason"], "ok");
+        assert!(!other.exists(), "x-harness-root must not redirect the capture");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     // ── extract_openai ─────────────────────────────────────────────────────────
@@ -1376,163 +830,5 @@ mod extraction_tests {
         assert_eq!(usage["input_tokens"], 55);
         assert_eq!(usage["output_tokens"], 22);
         assert_eq!(usage["raw"][0]["thoughtsTokenCount"], 9);
-    }
-
-    // ── accumulate_sse_openai ──────────────────────────────────────────────────
-
-    #[test]
-    fn sse_openai_text_stream() {
-        let buf = sse(&[
-            json!({"choices": [{"delta": {"content": "Hello"}}]}),
-            json!({"choices": [{"delta": {"content": " world"}}]}),
-        ]);
-        let (reason, think, act) = accumulate_sse_openai(&buf);
-        assert_eq!(reason, "Hello world");
-        assert!(think.is_none());
-        assert!(act.is_none());
-    }
-
-    #[test]
-    fn sse_openai_grok_reasoning() {
-        let buf = sse(&[
-            json!({"choices": [{"delta": {"reasoning_content": "Step 1"}}]}),
-            json!({"choices": [{"delta": {"reasoning_content": " Step 2"}}]}),
-            json!({"choices": [{"delta": {"content": "Answer"}}]}),
-        ]);
-        let (reason, think, act) = accumulate_sse_openai(&buf);
-        assert_eq!(reason, "Answer");
-        let arr = think.unwrap();
-        let arr = arr.as_array().expect("think must be array");
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0].as_str().unwrap(), "Step 1 Step 2");
-        assert!(act.is_none());
-    }
-
-    #[test]
-    fn sse_openai_provider_usage() {
-        let buf = sse(&[
-            json!({"choices": [{"delta": {"content": "Answer"}}]}),
-            json!({"choices": [], "usage": {
-                "prompt_tokens": 89, "completion_tokens": 14, "total_tokens": 103
-            }}),
-        ]);
-        let usage = accumulate_sse_openai_usage(&buf).unwrap();
-        assert_eq!(usage["input_tokens"], 89);
-        assert_eq!(usage["output_tokens"], 14);
-        assert_eq!(usage["raw"].as_array().unwrap().len(), 1);
-    }
-
-    // ── accumulate_sse_anthropic ───────────────────────────────────────────────
-
-    #[test]
-    fn sse_anthropic_text_stream() {
-        let buf = sse(&[
-            json!({"type": "content_block_delta", "index": 0,
-                   "delta": {"type": "text_delta", "text": "Hello"}}),
-            json!({"type": "content_block_delta", "index": 0,
-                   "delta": {"type": "text_delta", "text": " world"}}),
-        ]);
-        let (reason, think, act) = accumulate_sse_anthropic(&buf);
-        assert_eq!(reason, "Hello world");
-        assert!(think.is_none());
-        assert!(act.is_none());
-    }
-
-    #[test]
-    fn sse_anthropic_thinking_delta() {
-        let buf = sse(&[
-            json!({"type": "content_block_delta", "index": 0,
-                   "delta": {"type": "thinking_delta", "thinking": "Let me"}}),
-            json!({"type": "content_block_delta", "index": 0,
-                   "delta": {"type": "thinking_delta", "thinking": " think"}}),
-            json!({"type": "content_block_delta", "index": 1,
-                   "delta": {"type": "text_delta", "text": "Answer"}}),
-        ]);
-        let (reason, think, act) = accumulate_sse_anthropic(&buf);
-        assert_eq!(reason, "Answer");
-        let arr = think.unwrap();
-        let arr = arr.as_array().expect("think must be array");
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["type"], "thinking");
-        assert_eq!(arr[0]["thinking"], "Let me think");
-        assert!(act.is_none());
-    }
-
-    #[test]
-    fn sse_anthropic_tool_use() {
-        let buf = sse(&[
-            json!({"type": "content_block_start", "index": 0,
-                   "content_block": {"type": "tool_use", "id": "toolu_1", "name": "search"}}),
-            json!({"type": "content_block_delta", "index": 0,
-                   "delta": {"type": "input_json_delta", "partial_json": "{\"n\":"}}),
-            json!({"type": "content_block_delta", "index": 0,
-                   "delta": {"type": "input_json_delta", "partial_json": "42}"}}),
-        ]);
-        let (reason, think, act) = accumulate_sse_anthropic(&buf);
-        assert_eq!(reason, "");
-        assert!(think.is_none());
-        let act = act.unwrap();
-        assert_eq!(act["type"], "tool_use");
-        assert_eq!(act["name"], "search");
-        assert_eq!(act["input"]["n"].as_u64().unwrap(), 42);
-    }
-
-    #[test]
-    fn sse_anthropic_provider_usage() {
-        let buf = sse(&[
-            json!({"type": "message_start", "message": {"usage": {
-                "input_tokens": 144, "output_tokens": 1
-            }}}),
-            json!({"type": "message_delta", "usage": {"output_tokens": 31}}),
-        ]);
-        let usage = accumulate_sse_anthropic_usage(&buf).unwrap();
-        assert_eq!(usage["input_tokens"], 144);
-        assert_eq!(usage["output_tokens"], 31);
-        assert_eq!(usage["raw"].as_array().unwrap().len(), 2);
-    }
-
-    // ── accumulate_sse_gemini ──────────────────────────────────────────────────
-
-    #[test]
-    fn sse_gemini_text_stream() {
-        let buf = sse(&[
-            json!({"candidates": [{"content": {"parts": [{"text": "Hello"}]}}]}),
-            json!({"candidates": [{"content": {"parts": [{"text": " world"}]}}]}),
-        ]);
-        let (reason, think, act) = accumulate_sse_gemini(&buf);
-        assert_eq!(reason, "Hello world");
-        assert!(think.is_none());
-        assert!(act.is_none());
-    }
-
-    #[test]
-    fn sse_gemini_thought_stream() {
-        let buf = sse(&[
-            json!({"candidates": [{"content": {"parts": [{"thought": true, "text": "Thinking..."}]}}]}),
-            json!({"candidates": [{"content": {"parts": [{"text": "Answer"}]}}]}),
-        ]);
-        let (reason, think, act) = accumulate_sse_gemini(&buf);
-        assert_eq!(reason, "Answer");
-        let arr = think.unwrap();
-        let arr = arr.as_array().expect("think must be array");
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["thought"], true);
-        assert_eq!(arr[0]["text"], "Thinking...");
-        assert!(act.is_none());
-    }
-
-    #[test]
-    fn sse_gemini_provider_usage() {
-        let buf = sse(&[
-            json!({"candidates": [{"content": {"parts": [{"text": "Answer"}]}}]}),
-            json!({"usageMetadata": {
-                "promptTokenCount": 233, "candidatesTokenCount": 44,
-                "thoughtsTokenCount": 17, "totalTokenCount": 294
-            }}),
-        ]);
-        let usage = accumulate_sse_gemini_usage(&buf).unwrap();
-        assert_eq!(usage["input_tokens"], 233);
-        assert_eq!(usage["output_tokens"], 44);
-        assert_eq!(usage["raw"][0]["thoughtsTokenCount"], 17);
     }
 }

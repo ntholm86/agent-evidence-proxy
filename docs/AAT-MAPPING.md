@@ -26,7 +26,7 @@ This document provides a field-by-field mapping for interoperability analysis an
 |---------------|-----------|---------------|
 | `v` | — | Protocol version. AAT does not have a version field per-record. |
 | `seq` | (derived from `parent_record_id` chain) | Harness uses explicit monotonic integer; AAT uses UUID chain. Semantically equivalent for ordering. |
-| `sid` | `session_id` | Harness uses 26-character ULID; AAT uses UUIDv4. Both uniquely identify sessions. |
+| `sid` | `session_id` | Harness uses a 1–64 character `[A-Za-z0-9_-]` id (a ULID by default); AAT uses UUIDv4. Both uniquely identify sessions. |
 | `ts` | `timestamp` | Identical. Both require RFC 3339 UTC with millisecond precision. |
 | `model` | `model_id` | Harness requires this field; AAT marks it OPTIONAL. |
 | `in` | `input_hash` | Identical semantics. SHA-256 hash of input. Harness computes over structured `{system, messages, tools}` object. |
@@ -226,7 +226,7 @@ Because the Harness implements AAT's core hash-chaining primitive, it inherits A
 |------------|-------------|-------------------|
 | EU AI Act Article 12 (Record-Keeping) | §9.1 | ✅ Hash-chained records, session structure |
 | EU AI Act Article 13 (Transparency) | §9.1 | ✅ Full reasoning capture exceeds AAT baseline |
-| SOC 2 CC7.2 (System Monitoring) | §9.2 | ✅ Tamper-evident logging |
+| SOC 2 CC7.2 (System Monitoring) | §9.2 | ✅ Hash-chained logging |
 | ISO/IEC 42001 Clause 8.4 | §9.3 | ✅ Session audit trails |
 | PCI DSS v4.0.1 Req 10.2, 10.5 | §9.4 | ✅ Audit logs with integrity protection |
 

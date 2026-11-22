@@ -36,6 +36,14 @@ pub fn hash_input(system: Option<&str>, messages: Option<&Value>, tools: Option<
     format!("sha256:{:x}", digest)
 }
 
+/// A session id becomes a file name, so it is restricted to `^[A-Za-z0-9_-]{1,64}$`.
+pub fn is_valid_sid(sid: &str) -> bool {
+    (1..=64).contains(&sid.len())
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Append one ledger entry — fail-closed.
 /// Caller MUST NOT release the upstream response if this returns Err.
 pub struct SessionLedger;
@@ -53,10 +61,9 @@ impl SessionLedger {
         usage: Option<&Value>,
         reason: &str,
     ) -> Result<EntryMeta> {
-        let sessions_dir = root.join("sessions");
-        std::fs::create_dir_all(&sessions_dir).context("failed to create sessions directory")?;
+        std::fs::create_dir_all(root).context("failed to create evidence directory")?;
 
-        let path: PathBuf = sessions_dir.join(format!("{}.jsonl", sid));
+        let path: PathBuf = root.join(format!("{}.jsonl", sid));
 
         // Open for read+append — get exclusive lock via OS file lock.
         let mut file = OpenOptions::new()
@@ -211,7 +218,7 @@ mod tests {
 
         // The returned meta.prev is the hash of the entry just written.
         // Read the file and verify the written entry itself carries the genesis sentinel.
-        let path = root.join("sessions").join("s1.jsonl");
+        let path = root.join("s1.jsonl");
         let content = std::fs::read_to_string(path).expect("read");
         let entry: Value = serde_json::from_str(content.trim()).expect("parse");
         assert_eq!(entry["seq"], 0);
@@ -240,7 +247,7 @@ mod tests {
         )
         .expect("append");
 
-        let path = root.join("sessions").join("usage1.jsonl");
+        let path = root.join("usage1.jsonl");
         let content = std::fs::read_to_string(path).expect("read");
         let entry: Value = serde_json::from_str(content.trim()).expect("parse");
         assert_eq!(entry["usage"], usage);
@@ -267,7 +274,7 @@ mod tests {
             .expect("append");
         }
 
-        let path = root.join("sessions").join("s2.jsonl");
+        let path = root.join("s2.jsonl");
         let content = std::fs::read_to_string(path).expect("read");
         let entries: Vec<Value> = content
             .lines()
@@ -328,7 +335,7 @@ mod tests {
         )
         .expect("append 1");
 
-        let path = root.join("sessions").join("s3.jsonl");
+        let path = root.join("s3.jsonl");
         let content = std::fs::read_to_string(path).expect("read");
         let mut lines = content.lines().filter(|l| !l.trim().is_empty());
         let e0: Value = serde_json::from_str(lines.next().unwrap()).expect("e0");
@@ -356,8 +363,7 @@ mod tests {
     #[test]
     fn scan_tail_stops_at_torn_line() {
         let root = tmp_root("torn");
-        std::fs::create_dir_all(root.join("sessions")).expect("mkdir sessions");
-        let path = root.join("sessions").join("torn.jsonl");
+        let path = root.join("torn.jsonl");
 
         let entry0 = json!({
             "v": PROTOCOL_VERSION,
@@ -423,7 +429,7 @@ mod tests {
         .expect("append entry 0");
 
         // Simulate a crash mid-write of entry 1 — append a torn fragment.
-        let path = root.join("sessions").join("s5.jsonl");
+        let path = root.join("s5.jsonl");
         {
             let mut f = OpenOptions::new()
                 .append(true)
@@ -537,7 +543,7 @@ mod tests {
         h_a.join().expect("writer A thread");
         h_b.join().expect("writer B thread");
 
-        let path = root.join("sessions").join("sp1.jsonl");
+        let path = root.join("sp1.jsonl");
         let content = std::fs::read_to_string(&path).expect("read session file");
         let entries: Vec<Value> = content
             .lines()
