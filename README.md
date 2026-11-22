@@ -26,7 +26,7 @@ The ledger format is specified in [SPEC.md](./SPEC.md).
 HARNESS_ROOT=/path/to/evidence ./llm-harness-proxy
 ```
 
-The proxy listens on `127.0.0.1:8474` by default (`HARNESS_LISTEN` to override). Ledger files are written to `<HARNESS_ROOT>/<sid>.jsonl`. The location and the upstream URLs are read from the proxy's own environment at start; requests cannot change them. If `HARNESS_ROOT` is unset, the proxy uses `<git-repo-root>/.harness` for the nearest repo of the working directory, else `~/.harness`.
+The proxy listens on `127.0.0.1:8474` by default (`HARNESS_LISTEN` to override). Ledger files are written to `<HARNESS_ROOT>/<sid>.jsonl`. The location and the upstream URLs are read from the proxy's own environment at start; requests cannot change them. `HARNESS_ROOT` is required; the proxy does not start without it.
 
 When used with **ai-steward**, start the proxy with `HARNESS_ROOT` set to the bound ACM scope's `evidence/` folder.
 
