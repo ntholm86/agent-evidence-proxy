@@ -28,7 +28,7 @@ HARNESS_ROOT=/path/to/evidence ./llm-harness-proxy
 
 The proxy listens on `127.0.0.1:8474` by default (`HARNESS_LISTEN` to override). Ledger files are written to `<HARNESS_ROOT>/<sid>.jsonl`. The location and the upstream URLs are read from the proxy's own environment at start; requests cannot change them. `HARNESS_ROOT` is required; the proxy does not start without it.
 
-When used with **ai-steward**, start the proxy with `HARNESS_ROOT` set to the bound ACM scope's `evidence/` folder.
+When used with **ai-steward**, start the proxy with `HARNESS_ROOT` set to the bound SACM scope's `evidence/` folder.
 
 The session id comes from the optional `x-harness-session` request header and groups the calls of one run into one ledger file. It must match `^[A-Za-z0-9_-]{1,64}$`, otherwise the request is rejected with 400. Without the header a fresh ULID is used.
 
@@ -88,7 +88,7 @@ Read once at proxy start.
 
 | Variable | Default | Description |
 |---|---|---|
-| `HARNESS_ROOT` | required; no default | Folder the ledger files are written to (the ACM scope's `evidence/` folder). Created if absent. The proxy does not start without it. |
+| `HARNESS_ROOT` | required; no default | Folder the ledger files are written to (the SACM scope's `evidence/` folder). Created if absent. The proxy does not start without it. |
 | `HARNESS_LISTEN` | `127.0.0.1:8474` | Address to bind. |
 | `UPSTREAM_BASE_URL` | `https://api.openai.com` | Upstream for `/v1/chat/completions`. |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Upstream for `/v1/messages`. |
