@@ -3,6 +3,11 @@ name = "agent-evidence-proxy"
 version = "0.1.0"
 edition = "2021"
 description = "Agent Evidence Proxy (AEP): fail-closed capture, evidence ledger, release."
+license = "MIT"
+repository = "https://github.com/ntholm86/agent-evidence-proxy"
+authors = ["Nils Wendelboe Holmager"]
+readme = "../README.md"
+rust-version = "1.80"
 
 [[bin]]
 name = "agent-evidence-proxy"

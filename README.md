@@ -1,5 +1,7 @@
 # Agent Evidence Proxy (AEP)
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24624043.svg)](https://doi.org/10.5281/zenodo.24624043)
+
 A proxy that captures each non-streaming chat-completion call in a hash-chained JSONL evidence ledger and releases the response to the caller only after the entry has been written and fsync'd.
 
 The product is Agent Evidence Proxy (AEP). The underlying ledger format is specified in [SPEC.md](./SPEC.md).
@@ -140,6 +142,12 @@ CI builds and uploads artifacts for Windows x86_64 and Linux x86_64 on every pus
 
 - [SPEC.md](./SPEC.md) — protocol specification (entry format, hash chain, failure semantics)
 - [docs/AAT-MAPPING.md](./docs/AAT-MAPPING.md) — Field-by-field mapping to IETF Agent Audit Trail (draft-sharif-agent-audit-trail-00)
+
+## Cite this release
+
+Use [CITATION.cff](./CITATION.cff) for the current release metadata. The
+v0.1.0 Zenodo deposit is reserved as
+[10.5281/zenodo.24624043](https://doi.org/10.5281/zenodo.24624043).
 
 ---
 

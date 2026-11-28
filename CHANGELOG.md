@@ -1,0 +1,22 @@
+# Changelog
+
+## v0.1.0 - 2026-11-28
+
+First public release of Agent Evidence Proxy (AEP).
+
+- Renamed the product, repository, Rust crate, binary, and CI artifacts from
+  LLM Harness Proxy to Agent Evidence Proxy.
+- Captures buffered OpenAI-compatible, Anthropic, and Gemini model responses.
+- Persists provider-reported usage, tool calls, and exposed reasoning fields.
+- Writes an RFC 8785-canonicalized, SHA-256-linked JSONL ledger and fsyncs it
+  before releasing the response.
+- Refuses streaming requests and event-stream upstream responses so the
+  fail-closed write-before-release boundary remains intact.
+- Validates session identifiers and keeps the ledger root and upstream endpoints
+  outside request control.
+- Publishes 36 focused tests and Windows/Linux x86_64 release binaries.
+
+This release does not capture traffic that bypasses the proxy, client-side tool
+execution, provider-hidden reasoning, or request bodies. A hash chain detects
+partial or accidental edits but cannot prevent an actor with authority to
+rewrite the entire ledger and its chain.

@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release versions
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [[ "$tag" != v* ]]; then
+            echo "Release tags must start with v" >&2
+            exit 1
+          fi
+          version="${tag#v}"
+          cargo_version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)".*/\1/p}' proxy-rust/Cargo.toml)
+          cff_version=$(sed -n 's/^version: "\([^"]*\)".*/\1/p' CITATION.cff)
+          zenodo_version=$(sed -n 's/^  "version": "\([^"]*\)".*/\1/p' .zenodo.json)
+          for pair in "Cargo.toml:$cargo_version" "CITATION.cff:$cff_version" ".zenodo.json:$zenodo_version"; do
+            name="${pair%%:*}"
+            value="${pair##*:}"
+            if [[ "$value" != "$version" ]]; then
+              echo "$name version $value does not match $tag" >&2
+              exit 1
+            fi
+          done
+
+  build:
+    needs: validate
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: agent-evidence-proxy-windows
+            binary: agent-evidence-proxy.exe
+          - os: ubuntu-latest
+            artifact: agent-evidence-proxy-linux
+            binary: agent-evidence-proxy
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        working-directory: proxy-rust
+        run: cargo test --verbose
+      - name: Build
+        working-directory: proxy-rust
+        run: cargo build --release
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: proxy-rust/target/release/${{ matrix.binary }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: agent-evidence-proxy-*
+          path: release
+          merge-multiple: false
+      - name: Create checksums and verify tag
+        run: |
+          find release -type f -name 'agent-evidence-proxy*' -print
+          cd release
+          find . -type f -name 'agent-evidence-proxy*' -exec sha256sum {} \; | sort > SHA256SUMS
+          cat SHA256SUMS
+          cd ..
+          test "$(git rev-parse HEAD)" = "$(git rev-list -n 1 "${GITHUB_REF_NAME}")"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          assets=(
+            release/agent-evidence-proxy-windows/agent-evidence-proxy.exe
+            release/agent-evidence-proxy-linux/agent-evidence-proxy
+            release/SHA256SUMS
+          )
+          gh release create "${GITHUB_REF_NAME}" \
+            --verify-tag \
+            --title "Agent Evidence Proxy v${version}" \
+            --notes-file CHANGELOG.md \
+            "${assets[@]}"

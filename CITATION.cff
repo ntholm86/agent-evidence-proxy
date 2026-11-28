@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: "If you use Agent Evidence Proxy, please cite it as below."
+type: software
+title: "Agent Evidence Proxy (AEP)"
+abstract: >
+  Agent Evidence Proxy is a fail-closed HTTP proxy for independently capturing
+  buffered LLM responses in a hash-chained JSONL ledger. It intercepts
+  OpenAI-compatible, Anthropic, and Gemini calls, writes and fsyncs the evidence
+  before releasing a response, preserves provider-reported usage and exposed
+  reasoning or tool-call fields, and refuses streaming so the write-before-release
+  boundary is not weakened. It is a reference implementation of the evidence
+  capture layer required by the Principles of Earned Autonomy. Capture proves the
+  sequence and provider response visible at the proxy boundary, not reasoning
+  correctness, private model state, client-side tool execution, or tamper
+  resistance against an actor able to rewrite the complete ledger.
+authors:
+  - family-names: Holmager
+    given-names: Nils Wendelboe
+    orcid: "https://orcid.org/0009-0009-7157-9084"
+repository-code: "https://github.com/ntholm86/agent-evidence-proxy"
+license: MIT
+version: "0.1.0"
+date-released: "2026-11-28"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.24624043"
+    description: "Zenodo deposit for Agent Evidence Proxy v0.1.0"
+keywords:
+  - autonomous agents
+  - AI governance
+  - evidence capture
+  - audit trail
+  - hash chain
+  - fail-closed
+  - LLM proxy
+  - observable autonomy
+  - large language models

@@ -1,0 +1,48 @@
+{
+  "title": "Agent Evidence Proxy (AEP)",
+  "version": "0.1.0",
+  "language": "eng",
+  "description": "<p><strong>What this is.</strong> Agent Evidence Proxy (AEP) is a small fail-closed HTTP proxy that independently captures buffered LLM responses at the provider boundary.</p><p><strong>Contribution.</strong> The proxy writes a SHA-256 hash-chained JSONL ledger and fsyncs each entry before releasing the corresponding response to the caller. It supports OpenAI-compatible, Anthropic, and Gemini endpoints; records provider-reported usage, exposed reasoning fields, and tool calls; validates session identifiers; and keeps the ledger root and upstream addresses outside request control.</p><p><strong>Role in the research stack.</strong> AEP is the independently authored evidence layer associated with the <a href='https://github.com/ntholm86/principles-of-earned-autonomy'>Principles of Earned Autonomy (PEA)</a>. It complements agent-authored records by capturing traffic through an external process. It can provide evidence to implementations and experiments using <a href='https://github.com/ntholm86/agent-context-memory'>Agent Context Memory (ACM)</a>.</p><p><strong>Release scope.</strong> This v0.1.0 release includes the Rust reference implementation, protocol specification, 36 focused tests, and Windows/Linux x86_64 binaries. Streaming requests and event-stream upstream responses are deliberately refused because the response cannot be durably recorded before stream release.</p><p><strong>Limitations.</strong> The request body is not stored; only a canonicalized input hash is retained. Traffic that bypasses the proxy and client-side tool execution are not captured. Hidden model state and provider-hidden reasoning are not observable. The hash chain detects partial or accidental alteration, but it does not prevent an actor with authority over the entire file from rewriting the ledger and chain. A captured provider response is evidence of what crossed this boundary, not evidence that the response is correct or that generated reasoning faithfully represents internal model computation.</p><p><strong>Canonical source.</strong> <a href='https://github.com/ntholm86/agent-evidence-proxy'>GitHub repository</a>.</p>",
+  "creators": [
+    {
+      "name": "Holmager, Nils Wendelboe",
+      "orcid": "0009-0009-7157-9084"
+    }
+  ],
+  "upload_type": "software",
+  "license": "MIT",
+  "access_right": "open",
+  "keywords": [
+    "autonomous agents",
+    "AI governance",
+    "evidence capture",
+    "audit trail",
+    "hash chain",
+    "fail-closed",
+    "LLM proxy",
+    "observable autonomy",
+    "large language models",
+    "AEP",
+    "Agent Evidence Proxy"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "10.5281/zenodo.18417872",
+      "relation": "isSupplementTo",
+      "resource_type": "publication",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "https://github.com/ntholm86/principles-of-earned-autonomy",
+      "relation": "isSupplementTo",
+      "resource_type": "software",
+      "scheme": "url"
+    },
+    {
+      "identifier": "https://github.com/ntholm86/agent-context-memory",
+      "relation": "isSupplementTo",
+      "resource_type": "software",
+      "scheme": "url"
+    }
+  ]
+}
