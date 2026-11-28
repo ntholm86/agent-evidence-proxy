@@ -1,11 +1,11 @@
 ﻿[package]
-name = "llm-harness-proxy"
+name = "agent-evidence-proxy"
 version = "0.1.0"
 edition = "2021"
-description = "Harness Protocol — fail-closed MITM proxy. Dumb pipe: intercept, ledger, release."
+description = "Agent Evidence Proxy (AEP): fail-closed capture, evidence ledger, release."
 
 [[bin]]
-name = "llm-harness-proxy"
+name = "agent-evidence-proxy"
 path = "src/main.rs"
 
 [dependencies]

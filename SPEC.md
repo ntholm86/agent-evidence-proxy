@@ -302,7 +302,7 @@ A Rust binary implementing the MITM proxy deployment model (§1).
 
 - Implements §4 entry format, §5 hash chain (writes the chain; does not verify the whole file before appending), §6 `in` field, §8.2 session files and §9 write semantics.
 - Does not write `cont` entries (§7) or `index.jsonl` (§8.3–8.4), and does not hold a file lock (§9.4).
-- Pre-built binaries (`llm-harness-proxy.exe` / `llm-harness-proxy`) produced by CI at `.github/workflows/build-proxy.yml`.
+- Pre-built binaries (`agent-evidence-proxy.exe` / `agent-evidence-proxy`) produced by CI at `.github/workflows/build-proxy.yml`.
 
 ---
 

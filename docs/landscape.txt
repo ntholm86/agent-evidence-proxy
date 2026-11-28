@@ -50,14 +50,14 @@
   |  Capture thinking tokens verbatim from the raw inference       |
   |  stream, before the agent composes a narrative around them.    |
   |                                                                |
-  |  >>> NILS HOLMAGER -- llm-harness-proxy (proxy)                 |
+  |  >>> NILS HOLMAGER -- agent-evidence-proxy (proxy)                 |
   +----------------------------------------------------------------+
   |  REASONING RECORD -- INTEGRITY                                 |
   |  ............................................................ |
   |  Agent structurally cannot author or edit its own trail.       |
   |  Author-separation enforced at the infrastructure boundary.    |
   |                                                                |
-  |  >>> NILS HOLMAGER -- llm-harness-proxy (proxy)                 |
+  |  >>> NILS HOLMAGER -- agent-evidence-proxy (proxy)                 |
   +----------------------------------------------------------------+
   |  REASONING RECORD -- PROMPT-LEVEL MITIGATIONS                  |
   |  ............................................................ |

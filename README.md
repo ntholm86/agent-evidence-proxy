@@ -1,8 +1,8 @@
-# llm-harness-proxy
+# Agent Evidence Proxy (AEP)
 
-A proxy that records each non-streaming chat-completion call in a hash-chained JSONL ledger and releases the response to the caller only after the entry has been written and fsync'd.
+A proxy that captures each non-streaming chat-completion call in a hash-chained JSONL evidence ledger and releases the response to the caller only after the entry has been written and fsync'd.
 
-The ledger format is specified in [SPEC.md](./SPEC.md).
+The product is Agent Evidence Proxy (AEP). The underlying ledger format is specified in [SPEC.md](./SPEC.md).
 
 ## What it does and does not do
 
@@ -17,13 +17,13 @@ The ledger format is specified in [SPEC.md](./SPEC.md).
 ## Quickstart
 
 **1. Download the binary** from the latest [CI build](../../actions/workflows/build-proxy.yml):
-- `llm-harness-proxy-windows` — Windows x86_64
-- `llm-harness-proxy-linux` — Linux x86_64
+- `agent-evidence-proxy-windows` — Windows x86_64
+- `agent-evidence-proxy-linux` — Linux x86_64
 
 **2. Run the proxy:**
 
 ```sh
-HARNESS_ROOT=/path/to/evidence ./llm-harness-proxy
+HARNESS_ROOT=/path/to/evidence ./agent-evidence-proxy
 ```
 
 The proxy listens on `127.0.0.1:8474` by default (`HARNESS_LISTEN` to override). Ledger files are written to `<HARNESS_ROOT>/<sid>.jsonl`. The location and the upstream URLs are read from the proxy's own environment at start; requests cannot change them. `HARNESS_ROOT` is required; the proxy does not start without it.
@@ -99,7 +99,7 @@ Read once at proxy start.
 ## How it works
 
 ```
-Client → llm-harness-proxy:8474 → LLM API
+Client → agent-evidence-proxy:8474 → LLM API
                 ↓
          <HARNESS_ROOT>/<sid>.jsonl
          (fsync'd before response forwarded)
@@ -143,4 +143,4 @@ CI builds and uploads artifacts for Windows x86_64 and Linux x86_64 on every pus
 
 ---
 
-Author: [Nils Wendelboe Holmager](https://nilsholmager.com/) · [Project context and connected work](https://nilsholmager.com/research/llm-harness-proxy/)
+Author: [Nils Wendelboe Holmager](https://nilsholmager.com/) · [Project context and connected work](https://nilsholmager.com/research/agent-evidence-proxy/)

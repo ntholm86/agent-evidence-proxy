@@ -87,7 +87,7 @@ async fn main() -> Result<()> {
         default_session,
     });
 
-    info!("llm-harness-proxy listening on {}", listen);
+    info!("agent-evidence-proxy listening on {}", listen);
     info!("harness-root: {}", state.harness_root.display());
 
     let app = Router::new()

@@ -42,8 +42,8 @@ jobs:
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llm-harness-proxy-windows
-          path: proxy-rust/target/release/llm-harness-proxy.exe
+          name: agent-evidence-proxy-windows
+          path: proxy-rust/target/release/agent-evidence-proxy.exe
           if-no-files-found: error
 
   build-linux:
@@ -79,6 +79,6 @@ jobs:
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llm-harness-proxy-linux
-          path: proxy-rust/target/release/llm-harness-proxy
+          name: agent-evidence-proxy-linux
+          path: proxy-rust/target/release/agent-evidence-proxy
           if-no-files-found: error
