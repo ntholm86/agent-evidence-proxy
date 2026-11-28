@@ -64,7 +64,7 @@
   |  Pre-commit prediction, reversal density, adversarial audit.   |
   |  Procedural discipline rather than structural guarantee.       |
   |                                                                |
-  |  >>> NILS HOLMAGER -- skills suite (PEA)                       |
+  |  >>> NILS HOLMAGER -- Agent Cognition Skills (ACS)             |
   +----------------------------------------------------------------+
   |  ACTION RECORD -- INTEGRITY                                    |
   |  ............................................................ |
