@@ -150,7 +150,7 @@ A conformant implementation MUST organize ledger files as:
   index.jsonl
 ```
 
-`<root>` is a directory set by the implementation's own configuration (for the proxy: `HARNESS_ROOT` at start). A request MUST NOT be able to choose or change it. In ai-steward deployments it is the `evidence/` folder of the bound SACM scope, and the observed agent MUST NOT be able to write to it.
+`<root>` is a directory set by the implementation's own configuration (for the proxy: `HARNESS_ROOT` at start). A request MUST NOT be able to choose or change it. In ai-steward deployments it is the `evidence/` folder of the bound ACM scope, and the observed agent MUST NOT be able to write to it.
 
 ### 8.2 Session files
 
