@@ -22,7 +22,7 @@ jobs:
             exit 1
           fi
           version="${tag#v}"
-          cargo_version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)".*/\1/p}' proxy-rust/Cargo.toml)
+          cargo_version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' proxy-rust/Cargo.toml | head -n1)
           cff_version=$(sed -n 's/^version: "\([^"]*\)".*/\1/p' CITATION.cff)
           zenodo_version=$(sed -n 's/^  "version": "\([^"]*\)".*/\1/p' .zenodo.json)
           for pair in "Cargo.toml:$cargo_version" "CITATION.cff:$cff_version" ".zenodo.json:$zenodo_version"; do
