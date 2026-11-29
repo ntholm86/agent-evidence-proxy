@@ -53,8 +53,8 @@ Every entry MUST contain:
 | `ts`    | string  | RFC 3339 UTC timestamp with millisecond precision and `Z` suffix.          |
 | `model` | string  | Model identifier producing this entry.                                     |
 | `in`    | string  | `"sha256:" + lowercase_hex(sha256(JCS_bytes(input)))`. See §10.             |
-| `reason`| string  | Model reasoning text. MAY be empty.                                        |
-| `act`   | object \| null | Action object, or `null` if this entry carries no action.            |
+| `reason`| string  | Captured model response text. MAY be empty because the provider supplied none or because the active profile omits the class. `capture.observed` and `capture.omitted` distinguish those cases. |
+| `act`   | object \| null | Action object, or `null` if this entry carries no action or the active profile omits the action class. |
 | `prev`  | string  | `"sha256:" + lowercase_hex(sha256(JCS_bytes(previous_entry)))`. See §10.    |
 
 ### 4.3 Optional fields
@@ -63,9 +63,9 @@ Every entry MUST contain:
 |----------------|---------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `cont`         | string        | `"open"` or `"closed"`. See §7. Absence is equivalent to `"closed"`.                                                                                                                                                                                                   |
 | `error`        | object        | Forensic error record. Present only when `act` is `null` due to a schema or processing failure.                                                                                                                                                                         |
-| `think`        | array \| null | Provider extended reasoning, captured verbatim as an array. Anthropic: array of `{type, thinking, signature}` content blocks. Grok: single-element array wrapping the raw `reasoning_content` string. Gemini: array of `{thought: true, text}` parts. `null` when the model produced no reasoning trace or the provider does not expose it. |
-| `transparency` | object        | `{"think": bool, "act": bool}` — machine-readable presence flags indicating whether `think` and `act` carry non-null data. Enables downstream analysis without content inspection.                                                                                     |
-| `usage`        | object \| null | Provider-reported token usage. `input_tokens` and `output_tokens` contain exact provider counts when supplied; either MAY be `null`. `raw` is a non-empty array preserving every native usage object observed in the response. `null` means the provider response supplied no usage object. Implementations MUST NOT estimate missing counts. |
+| `think`        | array \| null | Provider extended reasoning under a profile that retains it. Anthropic: array of `{type, thinking, signature}` content blocks. Grok: single-element array wrapping the raw `reasoning_content` string. Gemini: array of `{thought: true, text}` parts. `null` when unavailable, not exposed, or omitted by policy. |
+| `transparency` | object        | `{"think": bool, "act": bool}` — machine-readable provider-presence flags for the observed response. These describe upstream presence and do not by themselves mean the payload survived the active capture profile; consult `capture.observed` and `capture.omitted`. |
+| `usage`        | object \| null | Provider-reported token usage. `input_tokens` and `output_tokens` contain exact provider counts when supplied; either MAY be `null`. `raw` preserves native usage objects only when the profile retains `usage_raw`. `null` means the provider response supplied no usage object. Implementations MUST NOT estimate missing counts. |
 | `capture`      | object | Capture-policy provenance: `profile`, `policy_revision`, `retention_class`, `scope`, `observed`, `omitted`, `payload_bytes`, and optional `content_digests` or `protected_payload`. For minimized profiles, omitted response, reasoning and action payloads remain represented by their observation and digest state. `payload_bytes` reports observed, retained and omitted payload-byte totals. |
 
 Implementations MAY add fields not listed here. Readers MUST ignore unknown fields (forward compatibility).
