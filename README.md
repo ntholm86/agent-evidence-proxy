@@ -83,6 +83,10 @@ client = Anthropic(base_url="http://127.0.0.1:8474", api_key="...")
 
 `usage.raw` is preserved under `raw-opt-in`; `metadata-only` keeps only normalized provider counts plus content digests and removes `usage.raw`. The normalized `input_tokens` and `output_tokens` fields use provider-reported values only; the proxy never estimates missing counts.
 
+Every entry's `capture.payload_bytes` reports observed, retained and omitted
+payload bytes, so an operator can verify how the selected profile changes ledger
+payload cost without treating wall-clock timing as a portable conformance check.
+
 ---
 
 ## Supported providers

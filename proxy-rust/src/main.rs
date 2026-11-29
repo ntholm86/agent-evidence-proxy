@@ -157,6 +157,7 @@ impl CapturePolicy {
             "act": act.is_some(),
             "usage": usage.is_some(),
         });
+        let observed_payload_bytes = payload_bytes(reason, think, act, usage.as_ref());
         let omitted = match self.profile {
             CaptureProfile::MetadataOnly | CaptureProfile::PointerHash => {
                 let mut fields = Vec::new();
@@ -181,103 +182,136 @@ impl CapturePolicy {
             "observed": observed,
             "omitted": omitted,
         });
-        match self.profile {
-            CaptureProfile::MetadataOnly | CaptureProfile::PointerHash => {
-                let mut digests = serde_json::Map::new();
-                if !reason.is_empty() {
-                    digests.insert(
-                        "reason".to_string(),
-                        json!(ledger::hash_value(&json!(reason))),
-                    );
-                }
-                if let Some(value) = think {
-                    digests.insert("think".to_string(), json!(ledger::hash_value(value)));
-                }
-                if let Some(value) = act {
-                    digests.insert("act".to_string(), json!(ledger::hash_value(value)));
-                }
-                capture["content_digests"] = Value::Object(digests);
-                let usage = usage.and_then(|value| {
-                    let mut object = serde_json::Map::new();
-                    if let Some(input) = value.get("input_tokens") {
-                        object.insert("input_tokens".to_string(), input.clone());
-                    }
-                    if let Some(output) = value.get("output_tokens") {
-                        object.insert("output_tokens".to_string(), output.clone());
-                    }
-                    (!object.is_empty()).then_some(Value::Object(object))
-                });
-                (String::new(), None, None, usage, capture)
-            }
-            CaptureProfile::Redacted => {
-                let mut retained_reason = reason.to_string();
-                let mut retained_think = think.cloned();
-                let mut retained_act = act.cloned();
-                let mut retained_usage = usage;
-                let mut digests = serde_json::Map::new();
-                let mut omitted = Vec::new();
-
-                if self.redacted_fields.iter().any(|field| field == "reason") {
+        let (retained_reason, retained_think, retained_act, retained_usage, mut capture) =
+            match self.profile {
+                CaptureProfile::MetadataOnly | CaptureProfile::PointerHash => {
+                    let mut digests = serde_json::Map::new();
                     if !reason.is_empty() {
-                        omitted.push("reason");
                         digests.insert(
                             "reason".to_string(),
                             json!(ledger::hash_value(&json!(reason))),
                         );
                     }
-                    retained_reason.clear();
-                }
-                if self.redacted_fields.iter().any(|field| field == "think") {
                     if let Some(value) = think {
-                        omitted.push("think");
                         digests.insert("think".to_string(), json!(ledger::hash_value(value)));
                     }
-                    retained_think = None;
-                }
-                if self.redacted_fields.iter().any(|field| field == "act") {
                     if let Some(value) = act {
-                        omitted.push("act");
                         digests.insert("act".to_string(), json!(ledger::hash_value(value)));
                     }
-                    retained_act = None;
+                    capture["content_digests"] = Value::Object(digests);
+                    let usage = usage.and_then(|value| {
+                        let mut object = serde_json::Map::new();
+                        if let Some(input) = value.get("input_tokens") {
+                            object.insert("input_tokens".to_string(), input.clone());
+                        }
+                        if let Some(output) = value.get("output_tokens") {
+                            object.insert("output_tokens".to_string(), output.clone());
+                        }
+                        (!object.is_empty()).then_some(Value::Object(object))
+                    });
+                    (String::new(), None, None, usage, capture)
                 }
-                if self
-                    .redacted_fields
-                    .iter()
-                    .any(|field| field == "usage_raw")
-                {
-                    if let Some(value) = retained_usage.as_mut() {
-                        if let Some(raw) = value
-                            .as_object_mut()
-                            .and_then(|object| object.remove("raw"))
-                        {
-                            omitted.push("usage_raw");
-                            digests
-                                .insert("usage_raw".to_string(), json!(ledger::hash_value(&raw)));
+                CaptureProfile::Redacted => {
+                    let mut retained_reason = reason.to_string();
+                    let mut retained_think = think.cloned();
+                    let mut retained_act = act.cloned();
+                    let mut retained_usage = usage;
+                    let mut digests = serde_json::Map::new();
+                    let mut omitted = Vec::new();
+
+                    if self.redacted_fields.iter().any(|field| field == "reason") {
+                        if !reason.is_empty() {
+                            omitted.push("reason");
+                            digests.insert(
+                                "reason".to_string(),
+                                json!(ledger::hash_value(&json!(reason))),
+                            );
+                        }
+                        retained_reason.clear();
+                    }
+                    if self.redacted_fields.iter().any(|field| field == "think") {
+                        if let Some(value) = think {
+                            omitted.push("think");
+                            digests.insert("think".to_string(), json!(ledger::hash_value(value)));
+                        }
+                        retained_think = None;
+                    }
+                    if self.redacted_fields.iter().any(|field| field == "act") {
+                        if let Some(value) = act {
+                            omitted.push("act");
+                            digests.insert("act".to_string(), json!(ledger::hash_value(value)));
+                        }
+                        retained_act = None;
+                    }
+                    if self
+                        .redacted_fields
+                        .iter()
+                        .any(|field| field == "usage_raw")
+                    {
+                        if let Some(value) = retained_usage.as_mut() {
+                            if let Some(raw) = value
+                                .as_object_mut()
+                                .and_then(|object| object.remove("raw"))
+                            {
+                                omitted.push("usage_raw");
+                                digests.insert(
+                                    "usage_raw".to_string(),
+                                    json!(ledger::hash_value(&raw)),
+                                );
+                            }
                         }
                     }
-                }
 
-                capture["redacted_fields"] = json!(self.redacted_fields);
-                capture["omitted"] = json!(omitted);
-                capture["content_digests"] = Value::Object(digests);
-                (
-                    retained_reason,
-                    retained_think,
-                    retained_act,
-                    retained_usage,
+                    capture["redacted_fields"] = json!(self.redacted_fields);
+                    capture["omitted"] = json!(omitted);
+                    capture["content_digests"] = Value::Object(digests);
+                    (
+                        retained_reason,
+                        retained_think,
+                        retained_act,
+                        retained_usage,
+                        capture,
+                    )
+                }
+                CaptureProfile::RawOptIn => (
+                    reason.to_string(),
+                    think.cloned(),
+                    act.cloned(),
+                    usage,
                     capture,
-                )
-            }
-            CaptureProfile::RawOptIn => (
-                reason.to_string(),
-                think.cloned(),
-                act.cloned(),
-                usage,
-                capture,
-            ),
-        }
+                ),
+            };
+        let retained_payload_bytes = payload_bytes(
+            &retained_reason,
+            retained_think.as_ref(),
+            retained_act.as_ref(),
+            retained_usage.as_ref(),
+        );
+        capture["payload_bytes"] = json!({
+            "observed": observed_payload_bytes,
+            "retained": retained_payload_bytes,
+            "omitted": observed_payload_bytes.saturating_sub(retained_payload_bytes),
+        });
+        (
+            retained_reason,
+            retained_think,
+            retained_act,
+            retained_usage,
+            capture,
+        )
     }
+}
+
+fn payload_bytes(
+    reason: &str,
+    think: Option<&Value>,
+    act: Option<&Value>,
+    usage: Option<&Value>,
+) -> usize {
+    reason.len()
+        + think.map_or(0, ledger::canonical_size)
+        + act.map_or(0, ledger::canonical_size)
+        + usage.map_or(0, ledger::canonical_size)
 }
 
 fn parse_redacted_fields(value: &str) -> Result<Vec<String>> {
@@ -971,6 +1005,47 @@ mod extraction_tests {
         );
         assert!(parse_redacted_fields("").is_err());
         assert!(parse_redacted_fields("reason,pii").is_err());
+    }
+
+    #[test]
+    fn profile_retention_cost_is_linear_at_ten_and_one_hundred_events() {
+        fn retained_bytes(policy: &CapturePolicy, events: usize) -> usize {
+            (0..events)
+                .map(|index| {
+                    let think = json!([{"thinking": format!("private-{index}")}]);
+                    let act = json!({"name": "search", "input": {"index": index}});
+                    let usage = json!({
+                        "input_tokens": 10,
+                        "output_tokens": 4,
+                        "raw": {"index": index, "private_detail": "provider-data"}
+                    });
+                    let (_, _, _, _, capture) =
+                        policy.apply("private answer", Some(&think), Some(&act), Some(usage));
+                    capture["payload_bytes"]["retained"].as_u64().unwrap() as usize
+                })
+                .sum()
+        }
+
+        let metadata = CapturePolicy {
+            profile: CaptureProfile::MetadataOnly,
+            revision: "privacy-cost-1".to_string(),
+            retention_class: "short".to_string(),
+            scope: "cost-test".to_string(),
+            redacted_fields: Vec::new(),
+            protected_payload_root: None,
+        };
+        let raw = CapturePolicy {
+            profile: CaptureProfile::RawOptIn,
+            ..metadata.clone()
+        };
+
+        let metadata_1 = retained_bytes(&metadata, 1);
+        let metadata_10 = retained_bytes(&metadata, 10);
+        let metadata_100 = retained_bytes(&metadata, 100);
+        let raw_1 = retained_bytes(&raw, 1);
+        assert_eq!(metadata_10, metadata_1 * 10);
+        assert_eq!(metadata_100, metadata_10 * 10);
+        assert!(metadata_1 < raw_1);
     }
 
     #[test]

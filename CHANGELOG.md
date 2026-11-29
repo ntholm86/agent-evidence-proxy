@@ -9,6 +9,8 @@
   content digests in accepted ledger entries.
 - Remove raw response, reasoning, action and provider usage detail from
   `metadata-only` entries while preserving independent event evidence.
+- Record observed, retained and omitted payload bytes for measurable
+  profile-dependent capture cost.
 
 ## v0.1.0 - 2026-11-28
 
