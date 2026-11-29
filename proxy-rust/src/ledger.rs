@@ -25,6 +25,12 @@ pub fn hash_entry(entry: &Value) -> String {
     format!("sha256:{:x}", digest)
 }
 
+pub fn hash_value(value: &Value) -> String {
+    let canonical = jcs::canonicalize(value);
+    let digest = Sha256::digest(&canonical);
+    format!("sha256:{:x}", digest)
+}
+
 pub fn hash_input(system: Option<&str>, messages: Option<&Value>, tools: Option<&Value>) -> String {
     let payload = json!({
         "system": system,
@@ -49,6 +55,8 @@ pub fn is_valid_sid(sid: &str) -> bool {
 pub struct SessionLedger;
 
 impl SessionLedger {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn append_entry(
         root: &Path,
         sid: &str,
@@ -60,6 +68,39 @@ impl SessionLedger {
         act: Option<&Value>,
         usage: Option<&Value>,
         reason: &str,
+    ) -> Result<EntryMeta> {
+        let legacy_capture = json!({
+            "profile": "unspecified",
+            "omitted": [],
+        });
+        Self::append_entry_with_capture(
+            root,
+            sid,
+            model,
+            in_hash,
+            has_think,
+            think,
+            has_act,
+            act,
+            usage,
+            reason,
+            &legacy_capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_entry_with_capture(
+        root: &Path,
+        sid: &str,
+        model: &str,
+        in_hash: &str,
+        has_think: bool,
+        think: Option<&Value>,
+        has_act: bool,
+        act: Option<&Value>,
+        usage: Option<&Value>,
+        reason: &str,
+        capture: &Value,
     ) -> Result<EntryMeta> {
         std::fs::create_dir_all(root).context("failed to create evidence directory")?;
 
@@ -109,6 +150,7 @@ impl SessionLedger {
             "reason": reason,
             "act": act,
             "usage": usage,
+            "capture": capture,
             "prev": prev
         });
 
@@ -251,6 +293,41 @@ mod tests {
         let content = std::fs::read_to_string(path).expect("read");
         let entry: Value = serde_json::from_str(content.trim()).expect("parse");
         assert_eq!(entry["usage"], usage);
+    }
+
+    #[test]
+    fn capture_policy_is_persisted_and_hashed() {
+        let root = tmp_root("capture-policy");
+        let capture = json!({
+            "profile": "metadata-only",
+            "policy_revision": "privacy-3",
+            "retention_class": "30-days",
+            "scope": "project/example",
+            "observed": {"reason": true, "think": false, "act": false, "usage": true},
+            "omitted": ["reason"]
+        });
+        SessionLedger::append_entry_with_capture(
+            &root,
+            "capture1",
+            "m",
+            "sha256:00",
+            false,
+            None,
+            false,
+            None,
+            None,
+            "",
+            &capture,
+        )
+        .expect("append");
+
+        let path = root.join("capture1.jsonl");
+        let content = std::fs::read_to_string(path).expect("read");
+        let entry: Value = serde_json::from_str(content.trim()).expect("parse");
+        assert_eq!(entry["capture"], capture);
+        assert_eq!(entry["reason"], "");
+        assert!(entry["think"].is_null());
+        assert!(entry["act"].is_null());
     }
 
     // --- §12.2 Hash chain round-trip ------------------------------------------

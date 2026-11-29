@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Require an explicit AEP capture policy at startup.
+- Add `metadata-only` and explicit `raw-opt-in` profiles.
+- Record profile, policy revision, retention, scope, observations, omissions and
+  content digests in accepted ledger entries.
+- Remove raw response, reasoning, action and provider usage detail from
+  `metadata-only` entries while preserving independent event evidence.
+
 ## v0.1.0 - 2026-11-28
 
 First public release of Agent Evidence Proxy (AEP).

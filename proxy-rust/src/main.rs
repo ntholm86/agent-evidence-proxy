@@ -28,6 +28,132 @@ fn reject(status: StatusCode, message: &str) -> Reject {
 }
 
 type Extracted = (String, Option<Value>, Option<Value>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureProfile {
+    MetadataOnly,
+    RawOptIn,
+}
+
+impl CaptureProfile {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "metadata-only" => Ok(Self::MetadataOnly),
+            "raw-opt-in" => Ok(Self::RawOptIn),
+            other => anyhow::bail!(
+                "AEP_CAPTURE_PROFILE must be metadata-only or raw-opt-in (got {other:?}); other profiles are not yet implemented"
+            ),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::MetadataOnly => "metadata-only",
+            Self::RawOptIn => "raw-opt-in",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CapturePolicy {
+    profile: CaptureProfile,
+    revision: String,
+    retention_class: String,
+    scope: String,
+}
+
+impl CapturePolicy {
+    fn from_env() -> Result<Self> {
+        let required = |name: &str| -> Result<String> {
+            match std::env::var(name) {
+                Ok(value) if !value.trim().is_empty() => Ok(value),
+                _ => anyhow::bail!("{name} must be set before AEP starts"),
+            }
+        };
+        Ok(Self {
+            profile: CaptureProfile::parse(&required("AEP_CAPTURE_PROFILE")?)?,
+            revision: required("AEP_PRIVACY_POLICY_REVISION")?,
+            retention_class: required("AEP_RETENTION_CLASS")?,
+            scope: required("AEP_CAPTURE_SCOPE")?,
+        })
+    }
+
+    fn apply(
+        &self,
+        reason: &str,
+        think: Option<&Value>,
+        act: Option<&Value>,
+        usage: Option<Value>,
+    ) -> (String, Option<Value>, Option<Value>, Option<Value>, Value) {
+        let observed = json!({
+            "reason": !reason.is_empty(),
+            "think": think.is_some(),
+            "act": act.is_some(),
+            "usage": usage.is_some(),
+        });
+        let omitted = match self.profile {
+            CaptureProfile::MetadataOnly => {
+                let mut fields = Vec::new();
+                if !reason.is_empty() {
+                    fields.push("reason");
+                }
+                if think.is_some() {
+                    fields.push("think");
+                }
+                if act.is_some() {
+                    fields.push("act");
+                }
+                fields
+            }
+            CaptureProfile::RawOptIn => Vec::new(),
+        };
+        let mut capture = json!({
+            "profile": self.profile.name(),
+            "policy_revision": self.revision,
+            "retention_class": self.retention_class,
+            "scope": self.scope,
+            "observed": observed,
+            "omitted": omitted,
+        });
+        match self.profile {
+            CaptureProfile::MetadataOnly => {
+                let mut digests = serde_json::Map::new();
+                if !reason.is_empty() {
+                    digests.insert(
+                        "reason".to_string(),
+                        json!(ledger::hash_value(&json!(reason))),
+                    );
+                }
+                if let Some(value) = think {
+                    digests.insert("think".to_string(), json!(ledger::hash_value(value)));
+                }
+                if let Some(value) = act {
+                    digests.insert("act".to_string(), json!(ledger::hash_value(value)));
+                }
+                capture["content_digests"] = Value::Object(digests);
+                let usage = usage.and_then(|value| {
+                    let mut object = serde_json::Map::new();
+                    if let Some(input) = value.get("input_tokens") {
+                        object.insert("input_tokens".to_string(), input.clone());
+                    }
+                    if let Some(output) = value.get("output_tokens") {
+                        object.insert("output_tokens".to_string(), output.clone());
+                    }
+                    (!object.is_empty()).then_some(Value::Object(object))
+                });
+                (String::new(), None, None, usage, capture)
+            }
+            CaptureProfile::RawOptIn => (
+                reason.to_string(),
+                think.cloned(),
+                act.cloned(),
+                usage,
+                capture,
+            ),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     harness_root: PathBuf,
@@ -39,6 +165,7 @@ struct AppState {
     /// x-harness-session header append to this session file instead of
     /// generating a fresh ULID. Unset = current one-call-one-file behaviour.
     default_session: Option<String>,
+    capture_policy: CapturePolicy,
 }
 
 #[tokio::main]
@@ -67,6 +194,7 @@ async fn main() -> Result<()> {
         .to_string();
 
     let listen = std::env::var("HARNESS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8474".to_string());
+    let capture_policy = CapturePolicy::from_env()?;
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
@@ -85,6 +213,7 @@ async fn main() -> Result<()> {
         gemini_base,
         client,
         default_session,
+        capture_policy,
     });
 
     info!("agent-evidence-proxy listening on {}", listen);
@@ -228,11 +357,18 @@ async fn capture_and_release(
 
     let res_bytes = upstream.bytes().await.map_err(|e| {
         error!("upstream read error: {e}");
-        reject(StatusCode::BAD_GATEWAY, "upstream response could not be read")
+        reject(
+            StatusCode::BAD_GATEWAY,
+            "upstream response could not be read",
+        )
     })?;
     let (reason, think, act) = extract(&res_bytes);
     let usage = extract_usage(&res_bytes);
-    let entry = ledger::SessionLedger::append_entry(
+    let (reason, think, act, usage, capture) =
+        state
+            .capture_policy
+            .apply(&reason, think.as_ref(), act.as_ref(), usage);
+    let entry = ledger::SessionLedger::append_entry_with_capture(
         &state.harness_root,
         sid,
         model,
@@ -243,17 +379,24 @@ async fn capture_and_release(
         act.as_ref(),
         usage.as_ref(),
         &reason,
+        &capture,
     )
     .map_err(|e| {
         error!("ledger write failed — withholding response: {e}");
-        reject(StatusCode::INTERNAL_SERVER_ERROR, "ledger write failed; response withheld")
+        reject(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ledger write failed; response withheld",
+        )
     })?;
     let mut res = Response::new(Body::from(res_bytes));
     *res.status_mut() = StatusCode::OK;
     let h = res.headers_mut();
     h.insert(SESSION_HEADER, HeaderValue::from_str(sid).unwrap());
     h.insert("x-harness-seq", HeaderValue::from(entry.seq));
-    h.insert("x-harness-prev", HeaderValue::from_str(&entry.prev).unwrap());
+    h.insert(
+        "x-harness-prev",
+        HeaderValue::from_str(&entry.prev).unwrap(),
+    );
     Ok(res)
 }
 
@@ -497,6 +640,12 @@ mod extraction_tests {
             gemini_base: upstream_base,
             client: reqwest::Client::new(),
             default_session: None,
+            capture_policy: CapturePolicy {
+                profile: CaptureProfile::RawOptIn,
+                revision: "test-policy".to_string(),
+                retention_class: "test".to_string(),
+                scope: "test".to_string(),
+            },
         })
     }
 
@@ -507,8 +656,11 @@ mod extraction_tests {
     }
 
     fn chat_body(extra: Value) -> Bytes {
-        let mut body = json!({"model": "test-model", "messages": [{"role": "user", "content": "Test"}]});
-        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let mut body =
+            json!({"model": "test-model", "messages": [{"role": "user", "content": "Test"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         Bytes::from(body.to_string())
     }
 
@@ -516,6 +668,75 @@ mod extraction_tests {
         let content =
             std::fs::read_to_string(root.join(format!("{sid}.jsonl"))).expect("read ledger");
         serde_json::from_str(content.trim()).expect("parse ledger entry")
+    }
+
+    #[test]
+    fn metadata_only_profile_keeps_state_and_digests_but_not_payloads() {
+        let policy = CapturePolicy {
+            profile: CaptureProfile::MetadataOnly,
+            revision: "privacy-3".to_string(),
+            retention_class: "30-days".to_string(),
+            scope: "project/example".to_string(),
+        };
+        let think = json!([{"type": "thinking", "thinking": "private"}]);
+        let act = json!({"name": "delete", "input": {"id": 42}});
+        let usage = json!({
+            "input_tokens": 10,
+            "output_tokens": 4,
+            "raw": {"provider": "secret metadata"}
+        });
+
+        let (reason, captured_think, captured_act, captured_usage, capture) =
+            policy.apply("private answer", Some(&think), Some(&act), Some(usage));
+
+        assert_eq!(reason, "");
+        assert!(captured_think.is_none());
+        assert!(captured_act.is_none());
+        assert_eq!(
+            captured_usage,
+            Some(json!({"input_tokens": 10, "output_tokens": 4}))
+        );
+        assert_eq!(capture["profile"], "metadata-only");
+        assert_eq!(capture["policy_revision"], "privacy-3");
+        assert_eq!(capture["retention_class"], "30-days");
+        assert_eq!(capture["scope"], "project/example");
+        assert_eq!(capture["omitted"], json!(["reason", "think", "act"]));
+        assert_eq!(capture["observed"]["reason"], true);
+        assert_eq!(
+            capture["content_digests"]["reason"].as_str().unwrap().len(),
+            71
+        );
+        assert!(capture["content_digests"]["think"].is_string());
+        assert!(capture["content_digests"]["act"].is_string());
+    }
+
+    #[test]
+    fn raw_opt_in_preserves_previous_capture_behavior() {
+        let policy = CapturePolicy {
+            profile: CaptureProfile::RawOptIn,
+            revision: "privacy-raw-1".to_string(),
+            retention_class: "evidence".to_string(),
+            scope: "audit".to_string(),
+        };
+        let think = json!([{"thinking": "private"}]);
+        let act = json!({"name": "search"});
+        let usage = json!({"input_tokens": 1, "output_tokens": 1, "raw": {"native": true}});
+
+        let (reason, captured_think, captured_act, captured_usage, capture) =
+            policy.apply("answer", Some(&think), Some(&act), Some(usage.clone()));
+
+        assert_eq!(reason, "answer");
+        assert_eq!(captured_think, Some(think));
+        assert_eq!(captured_act, Some(act));
+        assert_eq!(captured_usage, Some(usage));
+        assert_eq!(capture["profile"], "raw-opt-in");
+        assert_eq!(capture["omitted"], json!([]));
+    }
+
+    #[test]
+    fn unsupported_capture_profile_is_rejected() {
+        let error = CaptureProfile::parse("redacted").expect_err("redacted is not implemented");
+        assert!(error.to_string().contains("AEP_CAPTURE_PROFILE"));
     }
 
     #[tokio::test]
@@ -562,18 +783,26 @@ mod extraction_tests {
         let sid = "01KTESTSTREAM0000000000000";
         let stream = json!({"stream": true});
 
-        let err = openai_handler(State(state.clone()), session_headers(sid), chat_body(stream.clone()))
-            .await
-            .unwrap_err();
+        let err = openai_handler(
+            State(state.clone()),
+            session_headers(sid),
+            chat_body(stream.clone()),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         assert!(err.1 .0["error"]["message"]
             .as_str()
             .unwrap()
             .contains("streaming is not supported"));
 
-        let err = anthropic_handler(State(state.clone()), session_headers(sid), chat_body(stream))
-            .await
-            .unwrap_err();
+        let err = anthropic_handler(
+            State(state.clone()),
+            session_headers(sid),
+            chat_body(stream),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
 
         let err = gemini_handler(
@@ -589,7 +818,10 @@ mod extraction_tests {
         .unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
 
-        assert!(!root.exists(), "nothing may be written for a refused request");
+        assert!(
+            !root.exists(),
+            "nothing may be written for a refused request"
+        );
     }
 
     #[tokio::test]
@@ -619,9 +851,13 @@ mod extraction_tests {
         let state = test_state(&root, "http://127.0.0.1:1".to_string());
         let too_long = "a".repeat(65);
         for sid in ["..\\x", "../x", "a/b", "", "a.b", too_long.as_str()] {
-            let err = openai_handler(State(state.clone()), session_headers(sid), chat_body(json!({})))
-                .await
-                .unwrap_err();
+            let err = openai_handler(
+                State(state.clone()),
+                session_headers(sid),
+                chat_body(json!({})),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(err.0, StatusCode::BAD_REQUEST, "sid {sid:?}");
         }
         assert!(!root.exists());
@@ -641,8 +877,14 @@ mod extraction_tests {
         let state = test_state(&root, spawn_upstream(upstream).await);
         let sid = "client-run_1";
         let mut headers = session_headers(sid);
-        headers.insert("x-harness-root", HeaderValue::from_str(other.to_str().unwrap()).unwrap());
-        headers.insert("x-harness-upstream", HeaderValue::from_static("http://127.0.0.1:1"));
+        headers.insert(
+            "x-harness-root",
+            HeaderValue::from_str(other.to_str().unwrap()).unwrap(),
+        );
+        headers.insert(
+            "x-harness-upstream",
+            HeaderValue::from_static("http://127.0.0.1:1"),
+        );
 
         let response = openai_handler(State(state), headers, chat_body(json!({})))
             .await
@@ -650,7 +892,10 @@ mod extraction_tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         assert_eq!(read_entry(&root, sid)["reason"], "ok");
-        assert!(!other.exists(), "x-harness-root must not redirect the capture");
+        assert!(
+            !other.exists(),
+            "x-harness-root must not redirect the capture"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

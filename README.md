@@ -8,7 +8,7 @@ The product is Agent Evidence Proxy (AEP). The underlying ledger format is speci
 
 ## What it does and does not do
 
-- Records each call to `/v1/chat/completions`, `/v1/messages` and `/v1beta/models/*` that goes through it. The response (text, reasoning, tool calls, provider-reported usage) is stored; the request is not — only a SHA-256 hash of its canonicalized `system`, `messages` and `tools` (`in`) plus the model name.
+- Records each call to `/v1/chat/completions`, `/v1/messages` and `/v1beta/models/*` that goes through it under an explicit capture profile. `metadata-only` retains event state, hashes and normalized provider counts without response, reasoning or action payloads; `raw-opt-in` preserves those payloads. The request is not stored — only a SHA-256 hash of its canonicalized `system`, `messages` and `tools` (`in`) plus the model name.
 - If the ledger write fails, the response is withheld and the client gets a 500.
 - Streaming is refused: a request with `"stream": true` (or Gemini `:streamGenerateContent`) gets a 400, and an upstream `text/event-stream` answer gets a 502 with nothing forwarded, because a stream cannot be captured before it is released.
 - Entries are hash-chained, which detects accidental or partial edits. It does not stop an actor who can rewrite the whole file, and the ledger is only as independent as the account and host the proxy runs under. The agent being observed must not be able to write to the capture location.
@@ -25,10 +25,15 @@ The product is Agent Evidence Proxy (AEP). The underlying ledger format is speci
 **2. Run the proxy:**
 
 ```sh
-HARNESS_ROOT=/path/to/evidence ./agent-evidence-proxy
+HARNESS_ROOT=/path/to/evidence \
+AEP_CAPTURE_PROFILE=metadata-only \
+AEP_PRIVACY_POLICY_REVISION=privacy-v1 \
+AEP_RETENTION_CLASS=30-days \
+AEP_CAPTURE_SCOPE=project/example \
+./agent-evidence-proxy
 ```
 
-The proxy listens on `127.0.0.1:8474` by default (`HARNESS_LISTEN` to override). Ledger files are written to `<HARNESS_ROOT>/<sid>.jsonl`. The location and the upstream URLs are read from the proxy's own environment at start; requests cannot change them. `HARNESS_ROOT` is required; the proxy does not start without it.
+The proxy listens on `127.0.0.1:8474` by default (`HARNESS_LISTEN` to override). Ledger files are written to `<HARNESS_ROOT>/<sid>.jsonl`. The location, upstream URLs and capture policy are read from the proxy's own environment at start; requests cannot change them. `HARNESS_ROOT` and all four `AEP_*` policy variables below are required; the proxy does not start when they are missing or the profile is unsupported.
 
 When used with **ai-steward**, start the proxy with `HARNESS_ROOT` set to the bound ACM scope's `evidence/` folder.
 
@@ -64,11 +69,19 @@ client = Anthropic(base_url="http://127.0.0.1:8474", api_key="...")
     "output_tokens": 37,
     "raw": [{ "input_tokens": 184, "output_tokens": 37 }]
   },
+  "capture": {
+    "profile": "raw-opt-in",
+    "policy_revision": "privacy-v1",
+    "retention_class": "30-days",
+    "scope": "project/example",
+    "observed": {"reason": true, "think": false, "act": true, "usage": true},
+    "omitted": []
+  },
   "transparency": { "think": false, "act": true }
 }
 ```
 
-`usage.raw` preserves the provider's native usage object, including details such as cache or reasoning-token counts. The normalized `input_tokens` and `output_tokens` fields use provider-reported values only; the proxy never estimates missing counts.
+`usage.raw` is preserved under `raw-opt-in`; `metadata-only` keeps only normalized provider counts plus content digests and removes `usage.raw`. The normalized `input_tokens` and `output_tokens` fields use provider-reported values only; the proxy never estimates missing counts.
 
 ---
 
@@ -91,6 +104,10 @@ Read once at proxy start.
 | Variable | Default | Description |
 |---|---|---|
 | `HARNESS_ROOT` | required; no default | Folder the ledger files are written to (the ACM scope's `evidence/` folder). Created if absent. The proxy does not start without it. |
+| `AEP_CAPTURE_PROFILE` | required; no default | `metadata-only` or explicit `raw-opt-in`. Missing or unsupported profiles stop startup. |
+| `AEP_PRIVACY_POLICY_REVISION` | required; no default | Identifies the policy governing this capture session. |
+| `AEP_RETENTION_CLASS` | required; no default | Retention classification carried by every accepted evidence entry. |
+| `AEP_CAPTURE_SCOPE` | required; no default | Declared interaction or memory scope carried by every accepted evidence entry. |
 | `HARNESS_LISTEN` | `127.0.0.1:8474` | Address to bind. |
 | `UPSTREAM_BASE_URL` | `https://api.openai.com` | Upstream for `/v1/chat/completions`. |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Upstream for `/v1/messages`. |

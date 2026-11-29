@@ -66,6 +66,7 @@ Every entry MUST contain:
 | `think`        | array \| null | Provider extended reasoning, captured verbatim as an array. Anthropic: array of `{type, thinking, signature}` content blocks. Grok: single-element array wrapping the raw `reasoning_content` string. Gemini: array of `{thought: true, text}` parts. `null` when the model produced no reasoning trace or the provider does not expose it. |
 | `transparency` | object        | `{"think": bool, "act": bool}` — machine-readable presence flags indicating whether `think` and `act` carry non-null data. Enables downstream analysis without content inspection.                                                                                     |
 | `usage`        | object \| null | Provider-reported token usage. `input_tokens` and `output_tokens` contain exact provider counts when supplied; either MAY be `null`. `raw` is a non-empty array preserving every native usage object observed in the response. `null` means the provider response supplied no usage object. Implementations MUST NOT estimate missing counts. |
+| `capture`      | object | Capture-policy provenance: `profile`, `policy_revision`, `retention_class`, `scope`, `observed`, `omitted`, and optional `content_digests`. For minimized profiles, omitted response, reasoning and action payloads remain represented by their observation and digest state. |
 
 Implementations MAY add fields not listed here. Readers MUST ignore unknown fields (forward compatibility).
 
@@ -77,6 +78,14 @@ Provider mappings for `usage` are intentionally narrow: OpenAI-compatible `promp
 - `seq` MUST increase by exactly 1 between consecutive entries of the same session.
 - `prev` of the entry with `seq = 0` MUST be `"sha256:" + ("0" repeated 64 times)`.
 - `act` MUST be `null` on any entry with `cont: "open"` (see §7.3).
+- An AEP deployment MUST NOT start without an explicit capture profile, privacy
+  policy revision, retention class and capture scope.
+- `metadata-only` MUST NOT retain model response text, extended reasoning or
+  action payloads in `reason`, `think` or `act`; it MAY retain hashes and
+  normalized provider usage counts.
+- Raw response, reasoning and action payloads require the explicit
+  `raw-opt-in` profile. A missing or unsupported profile is an explicit startup
+  failure, not a raw-capture default.
 
 ---
 
