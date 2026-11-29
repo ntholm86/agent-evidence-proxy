@@ -32,6 +32,7 @@ type Extracted = (String, Option<Value>, Option<Value>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureProfile {
     MetadataOnly,
+    Redacted,
     RawOptIn,
 }
 
@@ -39,9 +40,10 @@ impl CaptureProfile {
     fn parse(value: &str) -> Result<Self> {
         match value {
             "metadata-only" => Ok(Self::MetadataOnly),
+            "redacted" => Ok(Self::Redacted),
             "raw-opt-in" => Ok(Self::RawOptIn),
             other => anyhow::bail!(
-                "AEP_CAPTURE_PROFILE must be metadata-only or raw-opt-in (got {other:?}); other profiles are not yet implemented"
+                "AEP_CAPTURE_PROFILE must be metadata-only, redacted or raw-opt-in (got {other:?}); pointer/hash is not yet implemented"
             ),
         }
     }
@@ -49,6 +51,7 @@ impl CaptureProfile {
     fn name(self) -> &'static str {
         match self {
             Self::MetadataOnly => "metadata-only",
+            Self::Redacted => "redacted",
             Self::RawOptIn => "raw-opt-in",
         }
     }
@@ -60,6 +63,7 @@ struct CapturePolicy {
     revision: String,
     retention_class: String,
     scope: String,
+    redacted_fields: Vec<String>,
 }
 
 impl CapturePolicy {
@@ -70,11 +74,18 @@ impl CapturePolicy {
                 _ => anyhow::bail!("{name} must be set before AEP starts"),
             }
         };
+        let profile = CaptureProfile::parse(&required("AEP_CAPTURE_PROFILE")?)?;
+        let redacted_fields = if profile == CaptureProfile::Redacted {
+            parse_redacted_fields(&required("AEP_REDACT_FIELDS")?)?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
-            profile: CaptureProfile::parse(&required("AEP_CAPTURE_PROFILE")?)?,
+            profile,
             revision: required("AEP_PRIVACY_POLICY_REVISION")?,
             retention_class: required("AEP_RETENTION_CLASS")?,
             scope: required("AEP_CAPTURE_SCOPE")?,
+            redacted_fields,
         })
     }
 
@@ -105,7 +116,7 @@ impl CapturePolicy {
                 }
                 fields
             }
-            CaptureProfile::RawOptIn => Vec::new(),
+            CaptureProfile::Redacted | CaptureProfile::RawOptIn => Vec::new(),
         };
         let mut capture = json!({
             "profile": self.profile.name(),
@@ -143,6 +154,66 @@ impl CapturePolicy {
                 });
                 (String::new(), None, None, usage, capture)
             }
+            CaptureProfile::Redacted => {
+                let mut retained_reason = reason.to_string();
+                let mut retained_think = think.cloned();
+                let mut retained_act = act.cloned();
+                let mut retained_usage = usage;
+                let mut digests = serde_json::Map::new();
+                let mut omitted = Vec::new();
+
+                if self.redacted_fields.iter().any(|field| field == "reason") {
+                    if !reason.is_empty() {
+                        omitted.push("reason");
+                        digests.insert(
+                            "reason".to_string(),
+                            json!(ledger::hash_value(&json!(reason))),
+                        );
+                    }
+                    retained_reason.clear();
+                }
+                if self.redacted_fields.iter().any(|field| field == "think") {
+                    if let Some(value) = think {
+                        omitted.push("think");
+                        digests.insert("think".to_string(), json!(ledger::hash_value(value)));
+                    }
+                    retained_think = None;
+                }
+                if self.redacted_fields.iter().any(|field| field == "act") {
+                    if let Some(value) = act {
+                        omitted.push("act");
+                        digests.insert("act".to_string(), json!(ledger::hash_value(value)));
+                    }
+                    retained_act = None;
+                }
+                if self
+                    .redacted_fields
+                    .iter()
+                    .any(|field| field == "usage_raw")
+                {
+                    if let Some(value) = retained_usage.as_mut() {
+                        if let Some(raw) = value
+                            .as_object_mut()
+                            .and_then(|object| object.remove("raw"))
+                        {
+                            omitted.push("usage_raw");
+                            digests
+                                .insert("usage_raw".to_string(), json!(ledger::hash_value(&raw)));
+                        }
+                    }
+                }
+
+                capture["redacted_fields"] = json!(self.redacted_fields);
+                capture["omitted"] = json!(omitted);
+                capture["content_digests"] = Value::Object(digests);
+                (
+                    retained_reason,
+                    retained_think,
+                    retained_act,
+                    retained_usage,
+                    capture,
+                )
+            }
             CaptureProfile::RawOptIn => (
                 reason.to_string(),
                 think.cloned(),
@@ -152,6 +223,24 @@ impl CapturePolicy {
             ),
         }
     }
+}
+
+fn parse_redacted_fields(value: &str) -> Result<Vec<String>> {
+    let mut fields = Vec::new();
+    for field in value.split(',').map(str::trim) {
+        if !matches!(field, "reason" | "think" | "act" | "usage_raw") {
+            anyhow::bail!(
+                "AEP_REDACT_FIELDS contains unsupported class {field:?}; expected reason, think, act or usage_raw"
+            );
+        }
+        if !fields.iter().any(|existing: &String| existing == field) {
+            fields.push(field.to_string());
+        }
+    }
+    if fields.is_empty() {
+        anyhow::bail!("AEP_REDACT_FIELDS must contain at least one redaction class");
+    }
+    Ok(fields)
 }
 
 #[derive(Clone)]
@@ -645,6 +734,7 @@ mod extraction_tests {
                 revision: "test-policy".to_string(),
                 retention_class: "test".to_string(),
                 scope: "test".to_string(),
+                redacted_fields: Vec::new(),
             },
         })
     }
@@ -677,6 +767,7 @@ mod extraction_tests {
             revision: "privacy-3".to_string(),
             retention_class: "30-days".to_string(),
             scope: "project/example".to_string(),
+            redacted_fields: Vec::new(),
         };
         let think = json!([{"type": "thinking", "thinking": "private"}]);
         let act = json!({"name": "delete", "input": {"id": 42}});
@@ -717,6 +808,7 @@ mod extraction_tests {
             revision: "privacy-raw-1".to_string(),
             retention_class: "evidence".to_string(),
             scope: "audit".to_string(),
+            redacted_fields: Vec::new(),
         };
         let think = json!([{"thinking": "private"}]);
         let act = json!({"name": "search"});
@@ -735,8 +827,52 @@ mod extraction_tests {
 
     #[test]
     fn unsupported_capture_profile_is_rejected() {
-        let error = CaptureProfile::parse("redacted").expect_err("redacted is not implemented");
+        let error =
+            CaptureProfile::parse("pointer-hash").expect_err("pointer/hash is not implemented");
         assert!(error.to_string().contains("AEP_CAPTURE_PROFILE"));
+    }
+
+    #[test]
+    fn redacted_profile_removes_only_configured_classes() {
+        let policy = CapturePolicy {
+            profile: CaptureProfile::Redacted,
+            revision: "privacy-redacted-1".to_string(),
+            retention_class: "30-days".to_string(),
+            scope: "project/example".to_string(),
+            redacted_fields: vec!["think".to_string(), "usage_raw".to_string()],
+        };
+        let think = json!([{"thinking": "private"}]);
+        let act = json!({"name": "search"});
+        let usage = json!({
+            "input_tokens": 10,
+            "output_tokens": 4,
+            "raw": {"provider": "private detail"}
+        });
+
+        let (reason, captured_think, captured_act, captured_usage, capture) =
+            policy.apply("answer", Some(&think), Some(&act), Some(usage));
+
+        assert_eq!(reason, "answer");
+        assert!(captured_think.is_none());
+        assert_eq!(captured_act, Some(act));
+        assert_eq!(
+            captured_usage,
+            Some(json!({"input_tokens": 10, "output_tokens": 4}))
+        );
+        assert_eq!(capture["omitted"], json!(["think", "usage_raw"]));
+        assert_eq!(capture["redacted_fields"], json!(["think", "usage_raw"]));
+        assert!(capture["content_digests"]["think"].is_string());
+        assert!(capture["content_digests"]["usage_raw"].is_string());
+    }
+
+    #[test]
+    fn redaction_fields_are_validated() {
+        assert_eq!(
+            parse_redacted_fields("reason, act,usage_raw,reason").unwrap(),
+            vec!["reason", "act", "usage_raw"]
+        );
+        assert!(parse_redacted_fields("").is_err());
+        assert!(parse_redacted_fields("reason,pii").is_err());
     }
 
     #[tokio::test]

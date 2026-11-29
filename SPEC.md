@@ -83,6 +83,10 @@ Provider mappings for `usage` are intentionally narrow: OpenAI-compatible `promp
 - `metadata-only` MUST NOT retain model response text, extended reasoning or
   action payloads in `reason`, `think` or `act`; it MAY retain hashes and
   normalized provider usage counts.
+- `redacted` MUST name one or more of `reason`, `think`, `act` and `usage_raw`
+  in its explicit redaction policy. It MUST omit exactly those classes, retain
+  digests for omitted content when present, and expose the configured and
+  effective omission lists.
 - Raw response, reasoning and action payloads require the explicit
   `raw-opt-in` profile. A missing or unsupported profile is an explicit startup
   failure, not a raw-capture default.
