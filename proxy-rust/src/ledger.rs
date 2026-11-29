@@ -31,6 +31,11 @@ pub fn hash_value(value: &Value) -> String {
     format!("sha256:{:x}", digest)
 }
 
+pub fn hash_bytes(value: &[u8]) -> String {
+    let digest = Sha256::digest(value);
+    format!("sha256:{:x}", digest)
+}
+
 pub fn hash_input(system: Option<&str>, messages: Option<&Value>, tools: Option<&Value>) -> String {
     let payload = json!({
         "system": system,

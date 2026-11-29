@@ -2,7 +2,7 @@ mod jcs;
 mod ledger;
 mod ulid;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{
     body::Body,
     extract::{OriginalUri, Path as PathParam, State},
@@ -13,7 +13,12 @@ use axum::{
 };
 use bytes::Bytes;
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    fs::OpenOptions,
+    io::{ErrorKind, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 use tracing::{error, info};
 
 const SESSION_HEADER: &str = "x-harness-session";
@@ -32,6 +37,7 @@ type Extracted = (String, Option<Value>, Option<Value>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureProfile {
     MetadataOnly,
+    PointerHash,
     Redacted,
     RawOptIn,
 }
@@ -40,10 +46,11 @@ impl CaptureProfile {
     fn parse(value: &str) -> Result<Self> {
         match value {
             "metadata-only" => Ok(Self::MetadataOnly),
+            "pointer/hash" => Ok(Self::PointerHash),
             "redacted" => Ok(Self::Redacted),
             "raw-opt-in" => Ok(Self::RawOptIn),
             other => anyhow::bail!(
-                "AEP_CAPTURE_PROFILE must be metadata-only, redacted or raw-opt-in (got {other:?}); pointer/hash is not yet implemented"
+                "AEP_CAPTURE_PROFILE must be metadata-only, pointer/hash, redacted or raw-opt-in (got {other:?})"
             ),
         }
     }
@@ -51,6 +58,7 @@ impl CaptureProfile {
     fn name(self) -> &'static str {
         match self {
             Self::MetadataOnly => "metadata-only",
+            Self::PointerHash => "pointer/hash",
             Self::Redacted => "redacted",
             Self::RawOptIn => "raw-opt-in",
         }
@@ -64,6 +72,7 @@ struct CapturePolicy {
     retention_class: String,
     scope: String,
     redacted_fields: Vec<String>,
+    protected_payload_root: Option<PathBuf>,
 }
 
 impl CapturePolicy {
@@ -80,12 +89,58 @@ impl CapturePolicy {
         } else {
             Vec::new()
         };
+        let protected_payload_root = if profile == CaptureProfile::PointerHash {
+            Some(PathBuf::from(required("AEP_PROTECTED_PAYLOAD_ROOT")?))
+        } else {
+            None
+        };
         Ok(Self {
             profile,
             revision: required("AEP_PRIVACY_POLICY_REVISION")?,
             retention_class: required("AEP_RETENTION_CLASS")?,
             scope: required("AEP_CAPTURE_SCOPE")?,
             redacted_fields,
+            protected_payload_root,
+        })
+    }
+
+    fn store_protected_payload(&self, payload: &[u8]) -> Result<ProtectedPayload> {
+        let root = self
+            .protected_payload_root
+            .as_ref()
+            .context("pointer/hash profile requires AEP_PROTECTED_PAYLOAD_ROOT")?;
+        std::fs::create_dir_all(root).context("failed to create protected payload directory")?;
+        let digest = ledger::hash_bytes(payload);
+        let key = digest.strip_prefix("sha256:").unwrap();
+        let path = root.join(format!("{key}.payload"));
+        let mut created = false;
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(payload)
+                    .context("failed to write protected payload")?;
+                file.sync_all()
+                    .context("failed to fsync protected payload")?;
+                created = true;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                let existing =
+                    std::fs::read(&path).context("failed to verify existing protected payload")?;
+                if existing.as_slice() != payload {
+                    anyhow::bail!("protected payload digest collision at {}", path.display());
+                }
+            }
+            Err(error) => {
+                return Err(error).context("failed to create protected payload");
+            }
+        }
+        Ok(ProtectedPayload {
+            reference: json!({
+                "uri": format!("aep-protected://{key}"),
+                "sha256": digest,
+                "bytes": payload.len(),
+            }),
+            path,
+            created,
         })
     }
 
@@ -103,7 +158,7 @@ impl CapturePolicy {
             "usage": usage.is_some(),
         });
         let omitted = match self.profile {
-            CaptureProfile::MetadataOnly => {
+            CaptureProfile::MetadataOnly | CaptureProfile::PointerHash => {
                 let mut fields = Vec::new();
                 if !reason.is_empty() {
                     fields.push("reason");
@@ -127,7 +182,7 @@ impl CapturePolicy {
             "omitted": omitted,
         });
         match self.profile {
-            CaptureProfile::MetadataOnly => {
+            CaptureProfile::MetadataOnly | CaptureProfile::PointerHash => {
                 let mut digests = serde_json::Map::new();
                 if !reason.is_empty() {
                     digests.insert(
@@ -233,6 +288,7 @@ fn parse_redacted_fields(value: &str) -> Result<Vec<String>> {
                 "AEP_REDACT_FIELDS contains unsupported class {field:?}; expected reason, think, act or usage_raw"
             );
         }
+
         if !fields.iter().any(|existing: &String| existing == field) {
             fields.push(field.to_string());
         }
@@ -241,6 +297,20 @@ fn parse_redacted_fields(value: &str) -> Result<Vec<String>> {
         anyhow::bail!("AEP_REDACT_FIELDS must contain at least one redaction class");
     }
     Ok(fields)
+}
+
+struct ProtectedPayload {
+    reference: Value,
+    path: PathBuf,
+    created: bool,
+}
+
+impl ProtectedPayload {
+    fn cleanup_after_failed_acceptance(self) {
+        if self.created {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -451,13 +521,32 @@ async fn capture_and_release(
             "upstream response could not be read",
         )
     })?;
+    let protected_payload = if state.capture_policy.profile == CaptureProfile::PointerHash {
+        Some(
+            state
+                .capture_policy
+                .store_protected_payload(&res_bytes)
+                .map_err(|e| {
+                    error!("protected payload write failed - withholding response: {e}");
+                    reject(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "protected payload write failed; response withheld",
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     let (reason, think, act) = extract(&res_bytes);
     let usage = extract_usage(&res_bytes);
-    let (reason, think, act, usage, capture) =
+    let (reason, think, act, usage, mut capture) =
         state
             .capture_policy
             .apply(&reason, think.as_ref(), act.as_ref(), usage);
-    let entry = ledger::SessionLedger::append_entry_with_capture(
+    if let Some(protected) = protected_payload.as_ref() {
+        capture["protected_payload"] = protected.reference.clone();
+    }
+    let entry = match ledger::SessionLedger::append_entry_with_capture(
         &state.harness_root,
         sid,
         model,
@@ -469,14 +558,19 @@ async fn capture_and_release(
         usage.as_ref(),
         &reason,
         &capture,
-    )
-    .map_err(|e| {
-        error!("ledger write failed — withholding response: {e}");
-        reject(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "ledger write failed; response withheld",
-        )
-    })?;
+    ) {
+        Ok(entry) => entry,
+        Err(error) => {
+            if let Some(protected) = protected_payload {
+                protected.cleanup_after_failed_acceptance();
+            }
+            error!("ledger write failed - withholding response: {error}");
+            return Err(reject(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ledger write failed; response withheld",
+            ));
+        }
+    };
     let mut res = Response::new(Body::from(res_bytes));
     *res.status_mut() = StatusCode::OK;
     let h = res.headers_mut();
@@ -735,6 +829,7 @@ mod extraction_tests {
                 retention_class: "test".to_string(),
                 scope: "test".to_string(),
                 redacted_fields: Vec::new(),
+                protected_payload_root: None,
             },
         })
     }
@@ -768,6 +863,7 @@ mod extraction_tests {
             retention_class: "30-days".to_string(),
             scope: "project/example".to_string(),
             redacted_fields: Vec::new(),
+            protected_payload_root: None,
         };
         let think = json!([{"type": "thinking", "thinking": "private"}]);
         let act = json!({"name": "delete", "input": {"id": 42}});
@@ -809,6 +905,7 @@ mod extraction_tests {
             retention_class: "evidence".to_string(),
             scope: "audit".to_string(),
             redacted_fields: Vec::new(),
+            protected_payload_root: None,
         };
         let think = json!([{"thinking": "private"}]);
         let act = json!({"name": "search"});
@@ -840,6 +937,7 @@ mod extraction_tests {
             retention_class: "30-days".to_string(),
             scope: "project/example".to_string(),
             redacted_fields: vec!["think".to_string(), "usage_raw".to_string()],
+            protected_payload_root: None,
         };
         let think = json!([{"thinking": "private"}]);
         let act = json!({"name": "search"});
@@ -873,6 +971,44 @@ mod extraction_tests {
         );
         assert!(parse_redacted_fields("").is_err());
         assert!(parse_redacted_fields("reason,pii").is_err());
+    }
+
+    #[test]
+    fn pointer_hash_stores_raw_payload_outside_ledger_and_returns_reference() {
+        let root = temp_root("protected-payload");
+        let policy = CapturePolicy {
+            profile: CaptureProfile::PointerHash,
+            revision: "privacy-pointer-1".to_string(),
+            retention_class: "restricted".to_string(),
+            scope: "project/example".to_string(),
+            redacted_fields: Vec::new(),
+            protected_payload_root: Some(root.clone()),
+        };
+        let payload = br#"{"choices":[{"message":{"content":"private answer"}}]}"#;
+
+        let protected = policy
+            .store_protected_payload(payload)
+            .expect("store payload");
+        let key = protected.reference["sha256"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.join(format!("{key}.payload"))).unwrap(),
+            payload
+        );
+        assert!(protected.reference["uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("aep-protected://"));
+        let (reason, think, act, usage, capture) = policy.apply("private answer", None, None, None);
+        assert_eq!(reason, "");
+        assert!(think.is_none());
+        assert!(act.is_none());
+        assert!(usage.is_none());
+        assert_eq!(capture["profile"], "pointer/hash");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -909,6 +1045,57 @@ mod extraction_tests {
             19
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn pointer_hash_handler_keeps_payload_outside_ledger() {
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                axum::Json(json!({
+                    "choices": [{"message": {"content": "protected answer"}}]
+                }))
+            }),
+        );
+        let root = temp_root("pointer-ledger");
+        let protected_root = temp_root("pointer-payload");
+        let state = Arc::new(AppState {
+            harness_root: root.clone(),
+            upstream_base: spawn_upstream(upstream).await,
+            anthropic_base: "http://127.0.0.1:1".to_string(),
+            gemini_base: "http://127.0.0.1:1".to_string(),
+            client: reqwest::Client::new(),
+            default_session: None,
+            capture_policy: CapturePolicy {
+                profile: CaptureProfile::PointerHash,
+                revision: "privacy-pointer-1".to_string(),
+                retention_class: "restricted".to_string(),
+                scope: "project/example".to_string(),
+                redacted_fields: Vec::new(),
+                protected_payload_root: Some(protected_root.clone()),
+            },
+        });
+        let sid = "01KTESTPOINTER00000000000";
+
+        let response = openai_handler(State(state), session_headers(sid), chat_body(json!({})))
+            .await
+            .expect("handler response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let entry = read_entry(&root, sid);
+        assert_eq!(entry["capture"]["profile"], "pointer/hash");
+        assert_eq!(entry["reason"], "");
+        let key = entry["capture"]["protected_payload"]["sha256"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap();
+        let payload_path = protected_root.join(format!("{key}.payload"));
+        let protected_payload = std::fs::read_to_string(payload_path).expect("protected payload");
+        assert!(protected_payload.contains("protected answer"));
+        assert!(!entry.to_string().contains("protected answer"));
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(protected_root);
     }
 
     #[tokio::test]

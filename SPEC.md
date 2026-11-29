@@ -87,6 +87,11 @@ Provider mappings for `usage` are intentionally narrow: OpenAI-compatible `promp
   in its explicit redaction policy. It MUST omit exactly those classes, retain
   digests for omitted content when present, and expose the configured and
   effective omission lists.
+- `pointer/hash` MUST durably store the upstream response in a separately
+  configured protected-payload store before acceptance of the ledger entry. The
+  ledger records only the protected `aep-protected://` reference, content
+  digest, byte count, policy provenance and omission state. A protected-store
+  or ledger failure MUST withhold the response.
 - Raw response, reasoning and action payloads require the explicit
   `raw-opt-in` profile. A missing or unsupported profile is an explicit startup
   failure, not a raw-capture default.

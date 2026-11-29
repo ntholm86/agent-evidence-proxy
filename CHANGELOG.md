@@ -3,8 +3,8 @@
 ## Unreleased
 
 - Require an explicit AEP capture policy at startup.
-- Add `metadata-only`, policy-configured `redacted`, and explicit `raw-opt-in`
-  profiles.
+- Add `metadata-only`, policy-configured `redacted`, protected `pointer/hash`,
+  and explicit `raw-opt-in` profiles.
 - Record profile, policy revision, retention, scope, observations, omissions and
   content digests in accepted ledger entries.
 - Remove raw response, reasoning, action and provider usage detail from
