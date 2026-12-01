@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Breaking: one name, AEP.** The protocol keeps no trace of its old name:
+  `HARNESS_ROOT`, `HARNESS_LISTEN` and `HARNESS_DEFAULT_SESSION` are now
+  `AEP_ROOT`, `AEP_LISTEN` and `AEP_DEFAULT_SESSION`, matching the `AEP_*`
+  policy variables; the headers `x-harness-session`, `x-harness-seq` and
+  `x-harness-prev` are now `x-aep-*`, and `x-aep-*` request headers are never
+  forwarded. Old names fail loudly instead of being ignored: the proxy does
+  not start while an old variable is set, and a request with an
+  `x-harness-*` header gets HTTP 400 naming its replacement. The Harness
+  Protocol is now the AEP Protocol. Clients must update together (AI Steward
+  does).
 - Require an explicit AEP capture policy at startup.
 - Add `metadata-only`, policy-configured `redacted`, protected `pointer/hash`,
   and explicit `raw-opt-in` profiles.

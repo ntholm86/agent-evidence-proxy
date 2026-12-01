@@ -1,4 +1,4 @@
-/// Harness Protocol ledger writer — fail-closed, hash-chained JSONL.
+/// AEP Protocol ledger writer — fail-closed, hash-chained JSONL.
 /// Implements SPEC S4, S5, S8, S9.1.
 use crate::jcs;
 use anyhow::{Context, Result};
@@ -240,7 +240,7 @@ mod tests {
     /// in this binary because tests run in parallel within the same process.
     fn tmp_root(label: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
-        p.push(format!("harness-ledger-{}-{}", std::process::id(), label));
+        p.push(format!("aep-ledger-{}-{}", std::process::id(), label));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).expect("create tmp root");
         p

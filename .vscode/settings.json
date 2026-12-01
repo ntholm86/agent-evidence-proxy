@@ -1,4 +1,0 @@
-{
-  "harness.model.name": "claude-3-5-haiku-20241022",
-  "harness.model.upstreamUrl": "https://api.anthropic.com"
-}

@@ -1,4 +1,4 @@
-# Harness Protocol Specification
+# AEP Protocol Specification
 
 **Version:** 1
 **Status:** Draft
@@ -8,7 +8,7 @@
 
 ## 1. Overview
 
-The Harness Protocol defines an enforcement and transport architecture for hash-chained, append-only ledgers of LLM reasoning and actions. It builds upon the baseline ledger format defined in the *Agent Audit Trail* specification (`draft-sharif-agent-audit-trail`) by introducing strict fail-closed action gating, continuations, and a Man-In-The-Middle (MITM) proxy deployment model.
+The AEP Protocol (formerly the LLM Harness Protocol) defines an enforcement and transport architecture for hash-chained, append-only ledgers of LLM reasoning and actions. It builds upon the baseline ledger format defined in the *Agent Audit Trail* specification (`draft-sharif-agent-audit-trail`) by introducing strict fail-closed action gating, continuations, and a Man-In-The-Middle (MITM) proxy deployment model.
 
 The protocol covers: the required entry subset, canonicalization, hash chaining, storage layout, write ordering, and the failure semantics that define Architectural Constraint. It does NOT cover: reasoning correctness, authorization, or encryption.
 
@@ -168,7 +168,7 @@ A conformant implementation MUST organize ledger files as:
   index.jsonl
 ```
 
-`<root>` is a directory set by the implementation's own configuration (for the proxy: `HARNESS_ROOT` at start). A request MUST NOT be able to choose or change it. In ai-steward deployments it is the `evidence/` folder of the bound ACM scope, and the observed agent MUST NOT be able to write to it.
+`<root>` is a directory set by the implementation's own configuration (for the proxy: `AEP_ROOT` at start). A request MUST NOT be able to choose or change it. In ai-steward deployments it is the `evidence/` folder of the bound ACM scope, and the observed agent MUST NOT be able to write to it.
 
 ### 8.2 Session files
 
@@ -250,7 +250,7 @@ This specification aligns with the trust tiers defined in the *Agent Audit Trail
 | **L2**| L1 + RFC 8785 canonicalization, SHA-256 hash chain via `prev`, full §4 entry format, §8 storage layout, §9 write semantics. |
 | L3    | L2 + cryptographic signature over `JCS_bytes(entry)` carried in a `sig` field, with key identifier in a `kid` field.           |
 
-A claim of "Harness Protocol compliant" without qualification MUST mean **L2 or higher** with strictly enforced **Fail-Closed (§9.1)** action gating. L0 and L1 are named substandards and MUST NOT claim compliance.
+A claim of "AEP Protocol compliant" without qualification MUST mean **L2 or higher** with strictly enforced **Fail-Closed (§9.1)** action gating. L0 and L1 are named substandards and MUST NOT claim compliance.
 
 L3 signature semantics are reserved; a future revision will fully specify the `sig` and `kid` fields.
 
@@ -292,9 +292,9 @@ One reference implementation is maintained in this repository:
 
 A Rust binary implementing the MITM proxy deployment model (§1).
 
-**Listens on** `127.0.0.1:8474` by default (override: `HARNESS_LISTEN`).
+**Listens on** `127.0.0.1:8474` by default (override: `AEP_LISTEN`).
 
-**Configuration** is read from the environment once, at proxy start. Requests cannot change the ledger root or the upstream. The session id comes from the `x-harness-session` request header and is validated as in §4.2 (HTTP 400 otherwise); the proxy generates a ULID when the header is absent. `x-harness-*` request headers are not forwarded upstream.
+**Configuration** is read from the environment once, at proxy start. Requests cannot change the ledger root or the upstream. The session id comes from the `x-aep-session` request header and is validated as in §4.2 (HTTP 400 otherwise); the proxy generates a ULID when the header is absent. `x-aep-*` request headers are not forwarded upstream. Names from before the rename to AEP are refused, naming their replacement: a request carrying an `x-harness-*` header gets HTTP 400, and the proxy does not start while `HARNESS_ROOT`, `HARNESS_LISTEN` or `HARNESS_DEFAULT_SESSION` is set.
 
 **Routes:**
 
@@ -308,8 +308,8 @@ A Rust binary implementing the MITM proxy deployment model (§1).
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `HARNESS_ROOT` | required; no default | Ledger root directory (§8.1) |
-| `HARNESS_LISTEN` | `127.0.0.1:8474` | Proxy listen address |
+| `AEP_ROOT` | required; no default | Ledger root directory (§8.1) |
+| `AEP_LISTEN` | `127.0.0.1:8474` | Proxy listen address |
 | `UPSTREAM_BASE_URL` | `https://api.openai.com` | OpenAI-compatible upstream base |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Anthropic upstream base |
 | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` | Gemini upstream base |

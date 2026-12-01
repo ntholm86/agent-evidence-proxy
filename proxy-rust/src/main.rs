@@ -21,7 +21,16 @@ use std::{
 };
 use tracing::{error, info};
 
-const SESSION_HEADER: &str = "x-harness-session";
+const SESSION_HEADER: &str = "x-aep-session";
+/// Prefix of the proxy's own headers; they are never forwarded upstream.
+const OWN_PREFIX: &str = "x-aep-";
+/// Names from before the rename to AEP. They fail loudly instead of being ignored.
+const RETIRED_PREFIX: &str = "x-harness-";
+const RETIRED_ENV: [(&str, &str); 3] = [
+    ("HARNESS_ROOT", "AEP_ROOT"),
+    ("HARNESS_LISTEN", "AEP_LISTEN"),
+    ("HARNESS_DEFAULT_SESSION", "AEP_DEFAULT_SESSION"),
+];
 const STREAM_REFUSED: &str =
     "streaming is not supported: a response cannot be captured before it is released";
 
@@ -33,6 +42,16 @@ fn reject(status: StatusCode, message: &str) -> Reject {
 }
 
 type Extracted = (String, Option<Value>, Option<Value>);
+
+/// Refuse to start when a variable from before the rename is set, naming its new name.
+fn check_retired_env(is_set: impl Fn(&str) -> bool) -> Result<()> {
+    for (old, new) in RETIRED_ENV {
+        if is_set(old) {
+            anyhow::bail!("{old} is no longer read; set {new} instead");
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureProfile {
@@ -349,13 +368,13 @@ impl ProtectedPayload {
 
 #[derive(Clone)]
 struct AppState {
-    harness_root: PathBuf,
+    ledger_root: PathBuf,
     upstream_base: String,
     anthropic_base: String,
     gemini_base: String,
     client: reqwest::Client,
-    /// When HARNESS_DEFAULT_SESSION is set, all calls without an explicit
-    /// x-harness-session header append to this session file instead of
+    /// When AEP_DEFAULT_SESSION is set, all calls without an explicit
+    /// x-aep-session header append to this session file instead of
     /// generating a fresh ULID. Unset = current one-call-one-file behaviour.
     default_session: Option<String>,
     capture_policy: CapturePolicy,
@@ -367,11 +386,12 @@ async fn main() -> Result<()> {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
         .init();
 
-    // The capture location comes only from the proxy's own configuration: HARNESS_ROOT is the
+    check_retired_env(|name| std::env::var_os(name).is_some())?;
+    // The capture location comes only from the proxy's own configuration: AEP_ROOT is the
     // evidence folder the ledger files are written to, and there is no default location.
-    let harness_root: PathBuf = match std::env::var("HARNESS_ROOT") {
+    let ledger_root: PathBuf = match std::env::var("AEP_ROOT") {
         Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
-        _ => anyhow::bail!("HARNESS_ROOT must be set to the evidence folder for the ledger files"),
+        _ => anyhow::bail!("AEP_ROOT must be set to the evidence folder for the ledger files"),
     };
     let upstream_base = std::env::var("UPSTREAM_BASE_URL")
         .unwrap_or_else(|_| "https://api.openai.com".to_string())
@@ -386,7 +406,7 @@ async fn main() -> Result<()> {
         .trim_end_matches('/')
         .to_string();
 
-    let listen = std::env::var("HARNESS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8474".to_string());
+    let listen = std::env::var("AEP_LISTEN").unwrap_or_else(|_| "127.0.0.1:8474".to_string());
     let capture_policy = CapturePolicy::from_env()?;
 
     let client = reqwest::Client::builder()
@@ -394,13 +414,13 @@ async fn main() -> Result<()> {
         .connection_verbose(false)
         .build()?;
 
-    let default_session = std::env::var("HARNESS_DEFAULT_SESSION").ok();
+    let default_session = std::env::var("AEP_DEFAULT_SESSION").ok();
     if let Some(ref sid) = default_session {
-        info!("harness-default-session: {}", sid);
+        info!("default-session: {}", sid);
     }
 
     let state = Arc::new(AppState {
-        harness_root,
+        ledger_root,
         upstream_base,
         anthropic_base,
         gemini_base,
@@ -410,7 +430,7 @@ async fn main() -> Result<()> {
     });
 
     info!("agent-evidence-proxy listening on {}", listen);
-    info!("harness-root: {}", state.harness_root.display());
+    info!("ledger-root: {}", state.ledger_root.display());
 
     let app = Router::new()
         .route("/v1/chat/completions", post(openai_handler))
@@ -433,6 +453,13 @@ fn check_request(
     if payload.get("stream") == Some(&Value::Bool(true)) {
         return Err(reject(StatusCode::BAD_REQUEST, STREAM_REFUSED));
     }
+    if let Some(old) = headers.keys().find(|k| k.as_str().starts_with(RETIRED_PREFIX)) {
+        let new = old.as_str().replacen(RETIRED_PREFIX, OWN_PREFIX, 1);
+        return Err(reject(
+            StatusCode::BAD_REQUEST,
+            &format!("{old} is no longer read; send {new} instead"),
+        ));
+    }
     let sid = match headers.get(SESSION_HEADER) {
         Some(v) => v.to_str().unwrap_or("").to_owned(),
         None => state.default_session.clone().unwrap_or_else(ulid::new_ulid),
@@ -440,7 +467,7 @@ fn check_request(
     if !ledger::is_valid_sid(&sid) {
         return Err(reject(
             StatusCode::BAD_REQUEST,
-            "invalid x-harness-session: expected 1-64 characters from [A-Za-z0-9_-]",
+            "invalid x-aep-session: expected 1-64 characters from [A-Za-z0-9_-]",
         ));
     }
     Ok((payload, sid))
@@ -581,7 +608,7 @@ async fn capture_and_release(
         capture["protected_payload"] = protected.reference.clone();
     }
     let entry = match ledger::SessionLedger::append_entry_with_capture(
-        &state.harness_root,
+        &state.ledger_root,
         sid,
         model,
         in_hash,
@@ -609,15 +636,15 @@ async fn capture_and_release(
     *res.status_mut() = StatusCode::OK;
     let h = res.headers_mut();
     h.insert(SESSION_HEADER, HeaderValue::from_str(sid).unwrap());
-    h.insert("x-harness-seq", HeaderValue::from(entry.seq));
+    h.insert("x-aep-seq", HeaderValue::from(entry.seq));
     h.insert(
-        "x-harness-prev",
+        "x-aep-prev",
         HeaderValue::from_str(&entry.prev).unwrap(),
     );
     Ok(res)
 }
 
-/// Forward request to upstream, dropping the harness's own `x-harness-*` headers.
+/// Forward request to upstream, dropping the proxy's own `x-aep-*` headers.
 async fn send_upstream(
     client: &reqwest::Client,
     url: &str,
@@ -627,7 +654,7 @@ async fn send_upstream(
     let mut req = client.post(url).body(body);
     for (k, v) in headers.iter() {
         let name = k.as_str();
-        if name == "host" || name == "content-length" || name.starts_with("x-harness-") {
+        if name == "host" || name == "content-length" || name.starts_with(OWN_PREFIX) {
             continue;
         }
         req = req.header(name, v.as_bytes());
@@ -843,7 +870,7 @@ mod extraction_tests {
 
     fn temp_root(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "harness-handler-{label}-{}-{}",
+            "aep-handler-{label}-{}-{}",
             std::process::id(),
             ulid::new_ulid()
         ))
@@ -851,7 +878,7 @@ mod extraction_tests {
 
     fn test_state(root: &PathBuf, upstream_base: String) -> Arc<AppState> {
         Arc::new(AppState {
-            harness_root: root.clone(),
+            ledger_root: root.clone(),
             upstream_base: upstream_base.clone(),
             anthropic_base: upstream_base.clone(),
             gemini_base: upstream_base,
@@ -1135,7 +1162,7 @@ mod extraction_tests {
         let root = temp_root("pointer-ledger");
         let protected_root = temp_root("pointer-payload");
         let state = Arc::new(AppState {
-            harness_root: root.clone(),
+            ledger_root: root.clone(),
             upstream_base: spawn_upstream(upstream).await,
             anthropic_base: "http://127.0.0.1:1".to_string(),
             gemini_base: "http://127.0.0.1:1".to_string(),
@@ -1262,11 +1289,11 @@ mod extraction_tests {
     }
 
     #[tokio::test]
-    async fn root_and_upstream_headers_are_ignored_and_not_forwarded() {
+    async fn own_headers_cannot_redirect_and_are_not_forwarded() {
         let upstream = Router::new().route(
             "/v1/chat/completions",
             post(|headers: HeaderMap| async move {
-                let leaked = headers.keys().any(|k| k.as_str().starts_with("x-harness-"));
+                let leaked = headers.keys().any(|k| k.as_str().starts_with(OWN_PREFIX));
                 axum::Json(json!({"choices": [{"message": {"content": if leaked { "LEAKED" } else { "ok" }}}]}))
             }),
         );
@@ -1276,11 +1303,11 @@ mod extraction_tests {
         let sid = "client-run_1";
         let mut headers = session_headers(sid);
         headers.insert(
-            "x-harness-root",
+            "x-aep-root",
             HeaderValue::from_str(other.to_str().unwrap()).unwrap(),
         );
         headers.insert(
-            "x-harness-upstream",
+            "x-aep-upstream",
             HeaderValue::from_static("http://127.0.0.1:1"),
         );
 
@@ -1292,9 +1319,31 @@ mod extraction_tests {
         assert_eq!(read_entry(&root, sid)["reason"], "ok");
         assert!(
             !other.exists(),
-            "x-harness-root must not redirect the capture"
+            "x-aep-root must not redirect the capture"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_retired_header_is_refused_and_names_its_new_name() {
+        let root = temp_root("retired");
+        let state = test_state(&root, "http://127.0.0.1:1".to_string());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-harness-session", HeaderValue::from_static("run_1"));
+
+        let err = openai_handler(State(state), headers, chat_body(json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1 .0.to_string().contains("send x-aep-session instead"));
+        assert!(!root.exists(), "a refused request captures nothing");
+    }
+
+    #[test]
+    fn a_retired_variable_stops_startup_and_names_its_new_name() {
+        let err = check_retired_env(|name| name == "HARNESS_ROOT").unwrap_err();
+        assert_eq!(err.to_string(), "HARNESS_ROOT is no longer read; set AEP_ROOT instead");
+        assert!(check_retired_env(|_| false).is_ok());
     }
 
     // ── extract_openai ─────────────────────────────────────────────────────────

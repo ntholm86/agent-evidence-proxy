@@ -25,7 +25,7 @@ The product is Agent Evidence Proxy (AEP). The underlying ledger format is speci
 **2. Run the proxy:**
 
 ```sh
-HARNESS_ROOT=/path/to/evidence \
+AEP_ROOT=/path/to/evidence \
 AEP_CAPTURE_PROFILE=metadata-only \
 AEP_PRIVACY_POLICY_REVISION=privacy-v1 \
 AEP_RETENTION_CLASS=30-days \
@@ -33,11 +33,11 @@ AEP_CAPTURE_SCOPE=project/example \
 ./agent-evidence-proxy
 ```
 
-The proxy listens on `127.0.0.1:8474` by default (`HARNESS_LISTEN` to override). Ledger files are written to `<HARNESS_ROOT>/<sid>.jsonl`. The location, upstream URLs and capture policy are read from the proxy's own environment at start; requests cannot change them. `HARNESS_ROOT` and all four `AEP_*` policy variables below are required; the proxy does not start when they are missing or the profile is unsupported.
+The proxy listens on `127.0.0.1:8474` by default (`AEP_LISTEN` to override). Ledger files are written to `<AEP_ROOT>/<sid>.jsonl`. The location, upstream URLs and capture policy are read from the proxy's own environment at start; requests cannot change them. `AEP_ROOT` and all four `AEP_*` policy variables below are required; the proxy does not start when they are missing or the profile is unsupported.
 
-When used with **ai-steward**, start the proxy with `HARNESS_ROOT` set to the bound ACM scope's `evidence/` folder.
+When used with **ai-steward**, start the proxy with `AEP_ROOT` set to the bound ACM scope's `evidence/` folder.
 
-The session id comes from the optional `x-harness-session` request header and groups the calls of one run into one ledger file. It must match `^[A-Za-z0-9_-]{1,64}$`, otherwise the request is rejected with 400. Without the header a fresh ULID is used.
+The session id comes from the optional `x-aep-session` request header and groups the calls of one run into one ledger file. It must match `^[A-Za-z0-9_-]{1,64}$`, otherwise the request is rejected with 400. Without the header a fresh ULID is used.
 
 **3. Point your LLM client at the proxy:**
 
@@ -52,7 +52,7 @@ client = Anthropic(base_url="http://127.0.0.1:8474", api_key="...")
 **4. Each call appends an entry to the session file:**
 
 ```jsonc
-// <HARNESS_ROOT>/<sid>.jsonl — one line per call
+// <AEP_ROOT>/<sid>.jsonl — one line per call
 {
   "v": 1, "seq": 0, "sid": "01KRNDE2C2DBE9AWNYPXKGSD7M",
   "ts": "2026-05-15T08:53:17.241Z", "model": "claude-haiku-4-5",
@@ -62,7 +62,7 @@ client = Anthropic(base_url="http://127.0.0.1:8474", api_key="...")
   "reason": "",                 // model text output
   "act": {                      // tool call (if any)
     "name": "record_result",
-    "input": { "status": "harness-act-verified" }
+    "input": { "status": "aep-act-verified" }
   },
   "usage": {                    // exact provider-reported counts; null if absent
     "input_tokens": 184,
@@ -97,7 +97,7 @@ payload cost without treating wall-clock timing as a portable conformance check.
 | Anthropic | `/v1/messages` | `ANTHROPIC_BASE_URL` to override (default: `https://api.anthropic.com`). |
 | Gemini | `/v1beta/models/*` | `GEMINI_BASE_URL` to override (default: `https://generativelanguage.googleapis.com`). |
 
-All request headers (including `Authorization` / `x-api-key`) are forwarded to the upstream except `x-harness-*`. No credentials are read or stored.
+All request headers (including `Authorization` / `x-api-key`) are forwarded to the upstream except `x-aep-*`. No credentials are read or stored.
 
 ---
 
@@ -107,14 +107,14 @@ Read once at proxy start.
 
 | Variable | Default | Description |
 |---|---|---|
-| `HARNESS_ROOT` | required; no default | Folder the ledger files are written to (the ACM scope's `evidence/` folder). Created if absent. The proxy does not start without it. |
+| `AEP_ROOT` | required; no default | Folder the ledger files are written to (the ACM scope's `evidence/` folder). Created if absent. The proxy does not start without it. |
 | `AEP_CAPTURE_PROFILE` | required; no default | `metadata-only`, `redacted`, `pointer/hash` or explicit `raw-opt-in`. Missing or unsupported profiles stop startup. |
 | `AEP_PRIVACY_POLICY_REVISION` | required; no default | Identifies the policy governing this capture session. |
 | `AEP_RETENTION_CLASS` | required; no default | Retention classification carried by every accepted evidence entry. |
 | `AEP_CAPTURE_SCOPE` | required; no default | Declared interaction or memory scope carried by every accepted evidence entry. |
 | `AEP_REDACT_FIELDS` | required only for `redacted` | Comma-separated `reason`, `think`, `act`, and/or `usage_raw`. Unknown or empty policy stops startup. |
 | `AEP_PROTECTED_PAYLOAD_ROOT` | required only for `pointer/hash` | Separate private store for raw upstream responses. It is not the ledger directory unless the operator deliberately configures it that way. |
-| `HARNESS_LISTEN` | `127.0.0.1:8474` | Address to bind. |
+| `AEP_LISTEN` | `127.0.0.1:8474` | Address to bind. |
 | `UPSTREAM_BASE_URL` | `https://api.openai.com` | Upstream for `/v1/chat/completions`. |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Upstream for `/v1/messages`. |
 | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` | Upstream for `/v1beta/models/*`. |
@@ -126,7 +126,7 @@ Read once at proxy start.
 ```
 Client → agent-evidence-proxy:8474 → LLM API
                 ↓
-         <HARNESS_ROOT>/<sid>.jsonl
+         <AEP_ROOT>/<sid>.jsonl
          (fsync'd before response forwarded)
 ```
 
