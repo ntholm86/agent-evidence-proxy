@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Continuations are retired.** AEP refuses streaming, and each entry holds
+  one complete reply released only after it is durable, so the `cont` field,
+  open and abandoned entries and continuation gating had no writer. Writers
+  must not write `cont`; readers accept and ignore it in older ledgers. This
+  retires an optional field nothing produced, so `v` stays 1. Section and test
+  numbers are kept so references stay valid. The AAT mapping drops its
+  continuation rows.
+
 - **Breaking: one name, AEP.** The protocol keeps no trace of its old name:
   `HARNESS_ROOT`, `HARNESS_LISTEN` and `HARNESS_DEFAULT_SESSION` are now
   `AEP_ROOT`, `AEP_LISTEN` and `AEP_DEFAULT_SESSION`, matching the `AEP_*`

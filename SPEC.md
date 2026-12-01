@@ -8,7 +8,7 @@
 
 ## 1. Overview
 
-The AEP Protocol (formerly the LLM Harness Protocol) defines an enforcement and transport architecture for hash-chained, append-only ledgers of LLM reasoning and actions. It builds upon the baseline ledger format defined in the *Agent Audit Trail* specification (`draft-sharif-agent-audit-trail`) by introducing strict fail-closed action gating, continuations, and a Man-In-The-Middle (MITM) proxy deployment model.
+The AEP Protocol (formerly the LLM Harness Protocol) defines an enforcement and transport architecture for hash-chained, append-only ledgers of LLM reasoning and actions. It builds upon the baseline ledger format defined in the *Agent Audit Trail* specification (`draft-sharif-agent-audit-trail`) by introducing strict fail-closed action gating and a Man-In-The-Middle (MITM) proxy deployment model.
 
 The protocol covers: the required entry subset, canonicalization, hash chaining, storage layout, write ordering, and the failure semantics that define Architectural Constraint. It does NOT cover: reasoning correctness, authorization, or encryption.
 
@@ -20,7 +20,6 @@ This specification acknowledges the Sharif AAT draft as the baseline ledger comp
 
 1. **Fail-closed semantics:** The guarantee that an action is never released or executed if its reasoning is not durably persisted.
 2. **MITM proxy:** A deployment architecture that intercepts standard LLM traffic via `base_url` overrides, requiring zero client-side library integration.
-3. **Continuations:** The `cont` states that prevent action release until a logical reasoning unit has completed.
 
 ---
 
@@ -61,7 +60,7 @@ Every entry MUST contain:
 
 | Field          | Type          | Meaning                                                                                                                                                                                                                                                                 |
 |----------------|---------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `cont`         | string        | `"open"` or `"closed"`. See §7. Absence is equivalent to `"closed"`.                                                                                                                                                                                                   |
+| `cont`         | string        | Retired (§7). Writers MUST NOT write it; readers MUST accept and ignore it. |
 | `error`        | object        | Forensic error record. Present only when `act` is `null` due to a schema or processing failure.                                                                                                                                                                         |
 | `think`        | array \| null | Provider extended reasoning under a profile that retains it. Anthropic: array of `{type, thinking, signature}` content blocks. Grok: single-element array wrapping the raw `reasoning_content` string. Gemini: array of `{thought: true, text}` parts. `null` when unavailable, not exposed, or omitted by policy. |
 | `transparency` | object        | `{"think": bool, "act": bool}` — machine-readable provider-presence flags for the observed response. These describe upstream presence and do not by themselves mean the payload survived the active capture profile; consult `capture.observed` and `capture.omitted`. |
@@ -77,7 +76,6 @@ Provider mappings for `usage` are intentionally narrow: OpenAI-compatible `promp
 - `seq` of the first entry of a session MUST be 0.
 - `seq` MUST increase by exactly 1 between consecutive entries of the same session.
 - `prev` of the entry with `seq = 0` MUST be `"sha256:" + ("0" repeated 64 times)`.
-- `act` MUST be `null` on any entry with `cont: "open"` (see §7.3).
 - An AEP deployment MUST NOT start without an explicit capture profile, privacy
   policy revision, retention class and capture scope.
 - `metadata-only` MUST NOT retain model response text, extended reasoning or
@@ -130,29 +128,13 @@ A ledger whose chain does not verify is **invalid**. Implementations MUST refuse
 
 containing the system prompt, the full message history submitted to the model, and any tool definitions in scope at the time of the call. Implementations MUST include all three fields; absent components MUST be represented as `null` or `[]` rather than omitted.
 
-The hash is computed once per LLM call, not per entry, and reused for every entry produced by that call (including all continuation entries — see §10).
+The hash is computed once per LLM call.
 
 ---
 
-## 7. Continuations
+## 7. Continuations (retired)
 
-Long reasoning MAY be split across multiple entries.
-
-### 7.1 Open continuation
-
-An entry with `cont: "open"` indicates that further entries with the same `sid` will continue the same logical reasoning unit.
-
-### 7.2 Closed continuation
-
-An entry with `cont: "closed"` (or with `cont` absent) terminates the logical reasoning unit.
-
-### 7.3 Action gating
-
-An `act` other than `null` MUST appear only on a closed entry. An open entry with a non-null `act` is a protocol violation; readers MUST flag it and writers MUST NOT produce it.
-
-### 7.4 Abandoned continuations
-
-If a session is reopened and the last entry of that session has `cont: "open"`, the implementation MUST append exactly one sealing entry with the next `seq`, `cont: "abandoned"`, `reason: ""`, `act: null`, and a valid `prev` before any new content is written.
+Earlier versions let one reply span several entries (`cont: "open"`, `"closed"`, `"abandoned"`) so a streamed reply could be released in parts while its action waited. AEP refuses streaming (§9.5), and every entry holds one complete reply released only after it is durable (§9.1), so no entry needs a later one to close it. Writers MUST NOT write `cont`; readers MUST accept and ignore it in older ledgers. This retires an optional field that no writer produced and needs no new `v` (§10).
 
 ---
 
@@ -231,7 +213,7 @@ An implementation MUST refuse streaming requests and MUST NOT forward an event-s
 ## 10. Versioning
 
 - `v` is an integer denoting a breaking-change generation.
-- Backward-compatible additions (new optional fields, new `cont` states) MUST NOT bump `v`. Readers MUST ignore unknown fields and unknown optional values.
+- Backward-compatible additions (new optional fields) MUST NOT bump `v`. Readers MUST ignore unknown fields and unknown optional values.
 - Renaming, removing, or changing the semantics of an existing field MUST bump `v`.
 - A single ledger file MUST contain entries of a single `v`.
 - Readers MUST refuse to process entries with `v` greater than they support. Readers SHOULD process older `v` if they implement that version's specification.
@@ -264,7 +246,7 @@ A conformant L2 implementation MUST pass the following test classes (the test su
 2. **Canonicalization** — given a fixed input value, two implementations produce byte-identical entries (modulo timestamp and `sid`).
 3. **Tamper detection** — flipping one bit in any non-final entry causes verification to fail at the next entry.
 4. **Crash recovery** — a file truncated mid-line is recovered to the last valid entry; subsequent appends produce a valid chain.
-5. **Continuation gating** — a writer attempting to emit `act != null` with `cont: "open"` is rejected.
+5. *(Retired with continuations, §7; numbering kept so references stay valid.)*
 6. **Index reconciliation** — deleting `index.jsonl` and restarting reproduces a byte-identical index (modulo `ts` of the reconciliation event itself).
 7. **Cross-process sequence** — two processes appending to the same session in alternation produce strictly increasing `seq` with no gaps and a valid chain.
 8. **Version refusal** — a reader for `v=1` refuses an entry with `v=2`.
@@ -319,7 +301,7 @@ A Rust binary implementing the MITM proxy deployment model (§1).
 **Streaming** is refused (§9.5).
 
 - Implements §4 entry format, §5 hash chain (writes the chain; does not verify the whole file before appending), §6 `in` field, §8.2 session files and §9 write semantics.
-- Does not write `cont` entries (§7) or `index.jsonl` (§8.3–8.4), and does not hold a file lock (§9.4).
+- Does not write `index.jsonl` (§8.3–8.4), and does not hold a file lock (§9.4).
 - Pre-built binaries (`agent-evidence-proxy.exe` / `agent-evidence-proxy`) produced by CI at `.github/workflows/build-proxy.yml`.
 
 ---

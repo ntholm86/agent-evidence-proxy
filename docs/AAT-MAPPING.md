@@ -12,9 +12,8 @@
 The AEP Protocol implements the core cryptographic guarantees of the IETF Agent Audit Trail (AAT) specification while extending it with:
 
 1. **Enforcement semantics** — fail-closed action gating (actions cannot execute until their reasoning is durably persisted)
-2. **Streaming continuations** — the `cont` field for long reasoning that spans multiple entries
-3. **Full reasoning capture** — the `think` field preserves reasoning tokens, not just their hash
-4. **MITM proxy deployment** — invisible interception via `base_url` override
+2. **Full reasoning capture** — the `think` field preserves reasoning tokens, not just their hash
+3. **MITM proxy deployment** — invisible interception via `base_url` override
 
 This document provides a field-by-field mapping for interoperability analysis and audit purposes.
 
@@ -33,7 +32,6 @@ This document provides a field-by-field mapping for interoperability analysis an
 | `reason` | (no direct equivalent) | AEP captures reasoning text directly. AAT uses `reasoning_hash` in `action_detail` for decisions. |
 | `act` | `action_detail` | AEP `act` is an untyped object. AAT requires `action_type` classification. See "Taxonomy Gap" below. |
 | `prev` | `prev_hash` | **Identical primitive.** Both use `SHA-256(JCS(previous_entry))` per RFC 8785. |
-| `cont` | — | AEP extension for streaming. AAT does not address multi-entry reasoning units. |
 | `think` | (no direct equivalent) | AEP captures full extended reasoning tokens. AAT's privacy-by-default design uses `reasoning_hash`. |
 | `error` | (maps to `action_type: "error"`) | AEP uses optional `error` object; AAT uses `action_type: "error"` with `action_detail` fields. |
 | `transparency` | — | AEP extension. Machine-readable presence flags for `think` and `act`. |
@@ -124,17 +122,7 @@ AAT is observational — it defines what to log, not when to release actions. Th
 
 This is the fail-closed guarantee that makes the ledger architecturally binding, not advisory.
 
-### 2. Streaming Continuations (§7)
-
-AAT assumes one record = one complete action. The AEP supports long reasoning split across entries:
-
-- `cont: "open"` — more entries follow for this reasoning unit
-- `cont: "closed"` — reasoning unit complete, action may be released
-- `cont: "abandoned"` — session resumed after incomplete unit
-
-AAT has no equivalent; implementers would need to concatenate multi-record reasoning manually.
-
-### 3. Full Reasoning Capture
+### 2. Full Reasoning Capture
 
 AAT's privacy-by-default design stores `reasoning_hash` — the hash of reasoning, not the reasoning itself. The AEP stores:
 
@@ -143,7 +131,7 @@ AAT's privacy-by-default design stores `reasoning_hash` — the hash of reasonin
 
 This enables post-hoc analysis of reasoning quality (e.g., ARF probes) at the cost of larger ledger files and potential privacy exposure.
 
-### 4. Invisible MITM Deployment
+### 3. Invisible MITM Deployment
 
 The AEP operates as a transparent proxy via `base_url` override, requiring no client library changes. AAT is transport-agnostic but assumes the agent itself emits records. The AEP intercepts and logs externally.
 
