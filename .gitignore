@@ -9,5 +9,8 @@ rustup-init.exe
 # Private trail - reasoning and session notes not for public exposure
 .acm/
 
+# Local harness capture sessions
+.harness/
+
 # Private trail - reasoning and session notes not for public exposure
 .acm/
