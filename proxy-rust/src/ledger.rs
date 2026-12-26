@@ -148,7 +148,7 @@ impl SessionLedger {
         // Scan existing entries to get seq + prev_hash.
         // If a torn line is found, truncate to clean_end before writing so the
         // recovery entry is not concatenated onto the torn fragment.
-        let (seq, prev, torn_offset) = scan_tail(&mut file)?;
+        let (seq, prev, torn_offset) = scan_tail(&mut file, sid)?;
         if let Some(offset) = torn_offset {
             // On Windows, .append(true) grants only FILE_APPEND_DATA, not
             // FILE_WRITE_DATA — insufficient for SetEndOfFile (set_len).
@@ -208,7 +208,7 @@ impl SessionLedger {
 /// `Some(n)` when a torn (unparseable) line was found after the last valid
 /// entry — `n` is the byte offset of that torn line so the caller can
 /// truncate the file there before the next write.
-fn scan_tail(file: &mut File) -> Result<(u64, String, Option<u64>)> {
+fn scan_tail(file: &mut File, expected_sid: &str) -> Result<(u64, String, Option<u64>)> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&*file);
     let mut last_entry: Option<Value> = None;
@@ -237,6 +237,15 @@ fn scan_tail(file: &mut File) -> Result<(u64, String, Option<u64>)> {
         }
         match serde_json::from_str::<Value>(trimmed) {
             Ok(obj) => {
+                if let Some(existing_sid) = obj.get("sid").and_then(|v| v.as_str()) {
+                    if existing_sid != expected_sid {
+                        anyhow::bail!(
+                            "session file sid mismatch: file holds '{}' but request asked for '{}'",
+                            existing_sid,
+                            expected_sid
+                        );
+                    }
+                }
                 clean_end += n as u64;
                 if let Some(seq) = obj.get("seq").and_then(|v| v.as_i64()) {
                     last_seq = seq;
@@ -526,7 +535,7 @@ mod tests {
             .append(true)
             .open(&path)
             .expect("open");
-        let (seq, prev, torn_offset) = scan_tail(&mut file).expect("scan_tail");
+        let (seq, prev, torn_offset) = scan_tail(&mut file, "torn").expect("scan_tail");
 
         assert_eq!(seq, 1, "seq continues from last clean entry (0 → 1)");
         assert_eq!(

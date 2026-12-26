@@ -622,6 +622,11 @@ async fn capture_and_release(
         state
             .capture_policy
             .apply(&reason, think.as_ref(), act.as_ref(), usage);
+    capture["response"] = json!({
+        "status": upstream_status.as_u16(),
+        "sha256": ledger::hash_bytes(&res_bytes),
+        "bytes": res_bytes.len(),
+    });
     if let Some(protected) = protected_payload.as_ref() {
         capture["protected_payload"] = protected.reference.clone();
     }
@@ -695,8 +700,13 @@ fn extract_openai(bytes: &[u8]) -> Extracted {
         .as_str()
         .unwrap_or("")
         .to_string();
-    let act = v["choices"][0]["message"]["tool_calls"].clone();
-    let act = if act.is_null() { None } else { Some(act) };
+    let act = if !v["choices"][0]["message"]["tool_calls"].is_null() {
+        Some(v["choices"][0]["message"]["tool_calls"].clone())
+    } else if !v["choices"][0]["message"]["function_call"].is_null() {
+        Some(v["choices"][0]["message"]["function_call"].clone())
+    } else {
+        None
+    };
     // Grok-style reasoning_content. OpenAI o-series exposes only a token count in
     // usage.completion_tokens_details.reasoning_tokens — content is not returned by
     // the API. Ceiling: think will be null for standard GPT and OpenAI o-series.

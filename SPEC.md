@@ -291,12 +291,19 @@ A Rust binary implementing the MITM proxy deployment model (§1).
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `AEP_ROOT` | required; no default | Ledger root directory (§8.1) |
+| `AEP_CAPTURE_PROFILE` | required; no default | Capture profile: `metadata-only`, `redacted`, `pointer/hash`, or `raw-opt-in` (§4.4) |
+| `AEP_PRIVACY_POLICY_REVISION` | required; no default | Privacy policy revision identifier (§4.4) |
+| `AEP_RETENTION_CLASS` | required; no default | Retention class label (§4.4) |
+| `AEP_CAPTURE_SCOPE` | required; no default | Declared capture scope (§4.4) |
+| `AEP_REDACT_FIELDS` | required for `redacted` | Comma-separated content classes removed by `redacted` (§4.4) |
+| `AEP_PROTECTED_PAYLOAD_ROOT` | required for `pointer/hash` | Separate storage root for protected payloads (§4.4) |
+| `AEP_DEFAULT_SESSION` | unset (ULID generated) | Optional fallback session id when `x-aep-session` is absent |
 | `AEP_LISTEN` | `127.0.0.1:8474` | Proxy listen address |
 | `UPSTREAM_BASE_URL` | `https://api.openai.com` | OpenAI-compatible upstream base |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Anthropic upstream base |
 | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` | Gemini upstream base |
 
-**Per-entry fields captured:** `think` (provider reasoning tokens; §4.3), `transparency` (§4.3), `act` (tool calls or function calls), `usage` (§4.3).
+**Per-entry fields captured:** `think` (provider reasoning tokens; §4.3), `transparency` (§4.3), `act` (tool calls or function calls), `usage` (§4.3), `capture` (profile, policy, omissions, digests, payload bytes, and response status/digest; §4.3–4.4).
 
 **Streaming** is refused (§9.5).
 
