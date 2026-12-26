@@ -412,6 +412,7 @@ async fn main() -> Result<()> {
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
         .connection_verbose(false)
         .build()?;
 
@@ -453,6 +454,18 @@ fn check_request(
         .map_err(|_| reject(StatusCode::BAD_REQUEST, "request body is not valid JSON"))?;
     if payload.get("stream") == Some(&Value::Bool(true)) {
         return Err(reject(StatusCode::BAD_REQUEST, STREAM_REFUSED));
+    }
+    if payload.get("n").and_then(|v| v.as_u64()).unwrap_or(1) > 1
+        || payload
+            .pointer("/generationConfig/candidateCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            > 1
+    {
+        return Err(reject(
+            StatusCode::BAD_REQUEST,
+            "multiple choices (n > 1 / candidateCount > 1) are not supported; AEP captures single-choice responses only",
+        ));
     }
     if let Some(old) = headers.keys().find(|k| k.as_str().starts_with(RETIRED_PREFIX)) {
         let new = old.as_str().replacen(RETIRED_PREFIX, OWN_PREFIX, 1);

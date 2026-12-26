@@ -19,6 +19,8 @@ fn session_lock(path: &Path) -> Arc<Mutex<()>> {
         (Some(parent), Some(name)) => parent.join(name),
         _ => path.to_path_buf(),
     };
+    #[cfg(windows)]
+    let key = PathBuf::from(key.to_string_lossy().to_ascii_lowercase());
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .entry(key)
@@ -223,6 +225,15 @@ fn scan_tail(file: &mut File) -> Result<(u64, String, Option<u64>)> {
         if trimmed.is_empty() {
             clean_end += n as u64;
             continue;
+        }
+        // A complete JSONL record always ends with '\n'; a final line missing '\n'
+        // was never acknowledged and must be truncated so the next append does not
+        // concatenate `{A}{B}\n` and later lose accepted entry B.
+        if !line.ends_with('\n') {
+            return match last_entry {
+                None => Ok((0, GENESIS_PREV.to_string(), Some(clean_end))),
+                Some(e) => Ok(((last_seq + 1) as u64, hash_entry(&e), Some(clean_end))),
+            };
         }
         match serde_json::from_str::<Value>(trimmed) {
             Ok(obj) => {
@@ -776,5 +787,30 @@ mod tests {
             before,
             "accepted entries after interior corruption must not be truncated"
         );
+    }
+
+    #[test]
+    fn unterminated_final_json_line_is_truncated_before_next_append() {
+        let root = tmp_root("unterminated_final");
+        SessionLedger::append_entry(&root, "s1", "m", "sha256:aa", false, None, false, None, None, "first")
+            .expect("first");
+        let path = root.join("s1.jsonl");
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        // Valid JSON object but missing trailing newline (never acknowledged).
+        write!(f, "{{\"v\":1,\"seq\":1,\"sid\":\"s1\",\"reason\":\"unacked\"}}").unwrap();
+        drop(f);
+
+        let meta = SessionLedger::append_entry(
+            &root, "s1", "m", "sha256:bb", false, None, false, None, None, "second",
+        )
+        .expect("second append recovers unterminated final line");
+        assert_eq!(meta.seq, 1);
+        let entries: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).expect("valid json line"))
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1]["reason"], "second");
     }
 }
