@@ -15,7 +15,7 @@ use bytes::Bytes;
 use serde_json::{json, Value};
 use std::{
     fs::OpenOptions,
-    io::{ErrorKind, Write},
+    io::Write,
     path::PathBuf,
     sync::Arc,
 };
@@ -131,35 +131,25 @@ impl CapturePolicy {
         std::fs::create_dir_all(root).context("failed to create protected payload directory")?;
         let digest = ledger::hash_bytes(payload);
         let key = digest.strip_prefix("sha256:").unwrap();
-        let path = root.join(format!("{key}.payload"));
-        let mut created = false;
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                file.write_all(payload)
-                    .context("failed to write protected payload")?;
-                file.sync_all()
-                    .context("failed to fsync protected payload")?;
-                created = true;
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let existing =
-                    std::fs::read(&path).context("failed to verify existing protected payload")?;
-                if existing.as_slice() != payload {
-                    anyhow::bail!("protected payload digest collision at {}", path.display());
-                }
-            }
-            Err(error) => {
-                return Err(error).context("failed to create protected payload");
-            }
-        }
+        let object_id = format!("{}-{key}", ulid::new_ulid());
+        let path = root.join(format!("{object_id}.payload"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .context("failed to create protected payload")?;
+        file.write_all(payload)
+            .context("failed to write protected payload")?;
+        file.sync_all()
+            .context("failed to fsync protected payload")?;
         Ok(ProtectedPayload {
             reference: json!({
-                "uri": format!("aep-protected://{key}"),
+                "uri": format!("aep-protected://{object_id}"),
                 "sha256": digest,
                 "bytes": payload.len(),
             }),
             path,
-            created,
+            created: true,
         })
     }
 
@@ -216,6 +206,17 @@ impl CapturePolicy {
                     }
                     if let Some(value) = act {
                         digests.insert("act".to_string(), json!(ledger::hash_value(value)));
+                    }
+                    if let Some(raw_usage) = usage.as_ref().and_then(|u| u.get("raw")) {
+                        digests.insert(
+                            "usage_raw".to_string(),
+                            json!(ledger::hash_value(raw_usage)),
+                        );
+                        if let Some(arr) = capture["omitted"].as_array_mut() {
+                            if !arr.iter().any(|v| v.as_str() == Some("usage_raw")) {
+                                arr.push(json!("usage_raw"));
+                            }
+                        }
                     }
                     capture["content_digests"] = Value::Object(digests);
                     let usage = usage.and_then(|value| {
@@ -562,11 +563,12 @@ async fn capture_and_release(
             reject(StatusCode::BAD_GATEWAY, "upstream request failed")
         })?;
 
-    let is_sse = upstream
-        .headers()
-        .get("content-type")
+    let upstream_status = upstream.status();
+    let upstream_content_type = upstream.headers().get("content-type").cloned();
+    let is_sse = upstream_content_type
+        .as_ref()
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.contains("text/event-stream"))
+        .map(|s| s.to_ascii_lowercase().contains("text/event-stream"))
         .unwrap_or(false);
     if is_sse {
         return Err(reject(
@@ -599,6 +601,9 @@ async fn capture_and_release(
         None
     };
     let (reason, think, act) = extract(&res_bytes);
+    // SPEC §4.3: transparency describes upstream presence, not post-policy retention.
+    let has_think = think.is_some();
+    let has_act = act.is_some();
     let usage = extract_usage(&res_bytes);
     let (reason, think, act, usage, mut capture) =
         state
@@ -612,9 +617,9 @@ async fn capture_and_release(
         sid,
         model,
         in_hash,
-        think.is_some(),
+        has_think,
         think.as_ref(),
-        act.is_some(),
+        has_act,
         act.as_ref(),
         usage.as_ref(),
         &reason,
@@ -633,8 +638,11 @@ async fn capture_and_release(
         }
     };
     let mut res = Response::new(Body::from(res_bytes));
-    *res.status_mut() = StatusCode::OK;
+    *res.status_mut() = upstream_status;
     let h = res.headers_mut();
+    if let Some(ct) = upstream_content_type {
+        h.insert("content-type", ct);
+    }
     h.insert(SESSION_HEADER, HeaderValue::from_str(sid).unwrap());
     h.insert("x-aep-seq", HeaderValue::from(entry.seq));
     h.insert(
@@ -654,7 +662,11 @@ async fn send_upstream(
     let mut req = client.post(url).body(body);
     for (k, v) in headers.iter() {
         let name = k.as_str();
-        if name == "host" || name == "content-length" || name.starts_with(OWN_PREFIX) {
+        if name == "host"
+            || name == "content-length"
+            || name == "accept-encoding"
+            || name.starts_with(OWN_PREFIX)
+        {
             continue;
         }
         req = req.header(name, v.as_bytes());
@@ -721,7 +733,12 @@ fn extract_anthropic(bytes: &[u8]) -> Extracted {
         for block in content {
             match block["type"].as_str() {
                 Some("text") => {
-                    reason = block["text"].as_str().unwrap_or("").to_string();
+                    if let Some(t) = block["text"].as_str() {
+                        if !reason.is_empty() && !t.is_empty() {
+                            reason.push('\n');
+                        }
+                        reason.push_str(t);
+                    }
                 }
                 Some("thinking") => {
                     think_blocks.push(block.clone());
@@ -948,7 +965,10 @@ mod extraction_tests {
         assert_eq!(capture["policy_revision"], "privacy-3");
         assert_eq!(capture["retention_class"], "30-days");
         assert_eq!(capture["scope"], "project/example");
-        assert_eq!(capture["omitted"], json!(["reason", "think", "act"]));
+        assert_eq!(
+            capture["omitted"],
+            json!(["reason", "think", "act", "usage_raw"])
+        );
         assert_eq!(capture["observed"]["reason"], true);
         assert_eq!(
             capture["content_digests"]["reason"].as_str().unwrap().len(),
@@ -956,6 +976,7 @@ mod extraction_tests {
         );
         assert!(capture["content_digests"]["think"].is_string());
         assert!(capture["content_digests"]["act"].is_string());
+        assert!(capture["content_digests"]["usage_raw"].is_string());
     }
 
     #[test]
@@ -1091,13 +1112,13 @@ mod extraction_tests {
         let protected = policy
             .store_protected_payload(payload)
             .expect("store payload");
-        let key = protected.reference["sha256"]
+        let object_id = protected.reference["uri"]
             .as_str()
             .unwrap()
-            .strip_prefix("sha256:")
+            .strip_prefix("aep-protected://")
             .unwrap();
         assert_eq!(
-            std::fs::read(root.join(format!("{key}.payload"))).unwrap(),
+            std::fs::read(root.join(format!("{object_id}.payload"))).unwrap(),
             payload
         );
         assert!(protected.reference["uri"]
@@ -1187,12 +1208,12 @@ mod extraction_tests {
         let entry = read_entry(&root, sid);
         assert_eq!(entry["capture"]["profile"], "pointer/hash");
         assert_eq!(entry["reason"], "");
-        let key = entry["capture"]["protected_payload"]["sha256"]
+        let object_id = entry["capture"]["protected_payload"]["uri"]
             .as_str()
             .unwrap()
-            .strip_prefix("sha256:")
+            .strip_prefix("aep-protected://")
             .unwrap();
-        let payload_path = protected_root.join(format!("{key}.payload"));
+        let payload_path = protected_root.join(format!("{object_id}.payload"));
         let protected_payload = std::fs::read_to_string(payload_path).expect("protected payload");
         assert!(protected_payload.contains("protected answer"));
         assert!(!entry.to_string().contains("protected answer"));

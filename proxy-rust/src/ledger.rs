@@ -5,10 +5,26 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
+
+fn session_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = match (path.parent().and_then(|p| p.canonicalize().ok()), path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    };
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 const PROTOCOL_VERSION: u64 = 1;
 const GENESIS_PREV: &str =
@@ -115,7 +131,11 @@ impl SessionLedger {
 
         let path: PathBuf = root.join(format!("{}.jsonl", sid));
 
-        // Open for read+append — get exclusive lock via OS file lock.
+        // Serialize same-session appends within this proxy process so concurrent
+        // Tokio tasks never race scan_tail and emit duplicate sequence numbers.
+        let lock = session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -212,8 +232,25 @@ fn scan_tail(file: &mut File) -> Result<(u64, String, Option<u64>)> {
                 }
                 last_entry = Some(obj);
             }
-            Err(_) => {
-                // Torn line — return clean_end as the truncation point.
+            Err(parse_err) => {
+                // SPEC §9.2: only a torn FINAL line (at EOF) may be truncated.
+                // Any non-empty bytes after this line indicate interior corruption
+                // or tampering — fail closed instead of deleting accepted entries.
+                let mut trailing = String::new();
+                loop {
+                    trailing.clear();
+                    let m = reader.read_line(&mut trailing)?;
+                    if m == 0 {
+                        break;
+                    }
+                    if !trailing.trim().is_empty() {
+                        anyhow::bail!(
+                            "corrupt interior ledger entry at byte {}: {} (refusing to truncate accepted evidence)",
+                            clean_end,
+                            parse_err
+                        );
+                    }
+                }
                 return match last_entry {
                     None => Ok((0, GENESIS_PREV.to_string(), Some(clean_end))),
                     Some(e) => Ok(((last_seq + 1) as u64, hash_entry(&e), Some(clean_end))),
@@ -671,5 +708,73 @@ mod tests {
                 i
             );
         }
+    }
+
+    #[test]
+    fn concurrent_same_session_appends_preserve_hash_chain() {
+        use std::thread;
+
+        let root = Arc::new(tmp_root("concurrent"));
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let r = root.clone();
+            handles.push(thread::spawn(move || {
+                for i in 0..4 {
+                    SessionLedger::append_entry(
+                        &r,
+                        "shared",
+                        "m",
+                        "sha256:aa",
+                        false,
+                        None,
+                        false,
+                        None,
+                        None,
+                        &format!("t{t}-i{i}"),
+                    )
+                    .expect("concurrent append");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+        let content = std::fs::read_to_string(root.join("shared.jsonl")).expect("read ledger");
+        let entries: Vec<Value> = content
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).expect("parse"))
+            .collect();
+        assert_eq!(entries.len(), 32);
+        assert_eq!(entries[0]["prev"].as_str().unwrap(), GENESIS_PREV);
+        for (i, e) in entries.iter().enumerate() {
+            assert_eq!(e["seq"].as_u64().unwrap(), i as u64);
+            if i > 0 {
+                assert_eq!(e["prev"].as_str().unwrap(), hash_entry(&entries[i - 1]));
+            }
+        }
+    }
+
+    #[test]
+    fn interior_corrupt_line_fails_closed_without_truncating_accepted_entries() {
+        let root = tmp_root("interior_corrupt");
+        SessionLedger::append_entry(&root, "s1", "m", "sha256:aa", false, None, false, None, None, "first")
+            .expect("first");
+        let path = root.join("s1.jsonl");
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{{\"broken_middle_line").unwrap();
+        writeln!(f, "{{\"v\":1,\"seq\":1,\"sid\":\"s1\",\"reason\":\"accepted_later\"}}").unwrap();
+        drop(f);
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let res = SessionLedger::append_entry(
+            &root, "s1", "m", "sha256:bb", false, None, false, None, None, "after",
+        );
+        assert!(res.is_err(), "interior corruption must fail closed");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "accepted entries after interior corruption must not be truncated"
+        );
     }
 }
