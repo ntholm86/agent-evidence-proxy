@@ -2,7 +2,7 @@
   "title": "Agent Evidence Proxy (AEP)",
   "version": "0.2.0",
   "language": "eng",
-  "description": "<p><strong>What this is.</strong> Agent Evidence Proxy (AEP) is a small fail-closed HTTP proxy that independently captures buffered LLM responses at the provider boundary into a SHA-256 hash-chained JSONL ledger and fsyncs each entry before releasing the response to the caller. It supports OpenAI-compatible, Anthropic, and Gemini endpoints under an explicit startup capture policy.</p><p><strong>Role in the Earned Autonomy stack.</strong> AEP is the independently authored evidence layer implementing Observable Autonomy for the <a href='https://doi.org/10.5281/zenodo.19732890'>Principles of Earned Autonomy (PEA)</a>, <a href='https://doi.org/10.5281/zenodo.20785505'>Agent Context Memory (ACM)</a>, and the <a href='https://doi.org/10.5281/zenodo.25633192'>Earned Autonomy Operating Model (EAOM)</a>. It stands on its own and supplies independent traffic evidence to AI Steward and experiments.</p><p><strong>v0.2.0 release.</strong> Renames all protocol variables and headers to AEP_* / x-aep-* (failing loudly on retired harness names), adds mandatory startup capture profiles (metadata-only, redacted, pointer/hash, raw-opt-in) with visible omissions and payload-byte accounting, retires unused streaming continuations, hardens concurrent same-session appends and fail-closed interior-corruption handling, preserves upstream HTTP status/Content-Type, refuses multi-choice requests, and ships with 50 focused Rust tests and Windows/Linux x86_64 binaries.</p><p><strong>Evidence and limitations.</strong> The request body is not stored; only a canonicalized input hash is retained. Traffic that bypasses the proxy, client-side tool execution, and provider-hidden reasoning are not captured. The hash chain detects partial or accidental alteration but does not prevent an actor with authority over the entire file from rewriting the ledger. Captured traffic is evidence of what crossed the proxy, not proof of correctness or faithful internal reasoning.</p><p><strong>Canonical source.</strong> <a href='https://github.com/ntholm86/agent-evidence-proxy'>GitHub repository</a>.</p>",
+  "description": "<p><strong>What this is.</strong> Agent Evidence Proxy (AEP) is a small fail-closed HTTP proxy that independently captures buffered LLM responses at the provider boundary into a SHA-256 hash-chained JSONL ledger and fsyncs each entry before releasing the response to the caller. It supports OpenAI-compatible, Anthropic, and Gemini endpoints under an explicit startup capture policy.</p><p><strong>Role in the Earned Autonomy stack.</strong> AEP is the independently authored evidence layer implementing Observable Autonomy for the <a href='https://doi.org/10.5281/zenodo.19732889'>Principles of Earned Autonomy (PEA)</a>, <a href='https://doi.org/10.5281/zenodo.20785505'>Agent Context Memory (ACM)</a>, and the <a href='https://doi.org/10.5281/zenodo.25633191'>Earned Autonomy Operating Model (EAOM)</a>. It stands on its own and supplies independent traffic evidence to AI Steward and experiments.</p><p><strong>v0.2.0 release.</strong> Renames all protocol variables and headers to AEP_* / x-aep-* (failing loudly on retired harness names), adds mandatory startup capture profiles (metadata-only, redacted, pointer/hash, raw-opt-in) with visible omissions and payload-byte accounting, retires unused streaming continuations, hardens concurrent same-session appends and fail-closed interior-corruption handling, preserves upstream HTTP status/Content-Type, refuses multi-choice requests, and ships with 50 focused Rust tests and Windows/Linux x86_64 binaries.</p><p><strong>Evidence and limitations.</strong> The request body is not stored; only a canonicalized input hash is retained. Traffic that bypasses the proxy, client-side tool execution, and provider-hidden reasoning are not captured. The hash chain detects partial or accidental alteration but does not prevent an actor with authority over the entire file from rewriting the ledger. Captured traffic is evidence of what crossed the proxy, not proof of correctness or faithful internal reasoning.</p><p><strong>Canonical source.</strong> <a href='https://github.com/ntholm86/agent-evidence-proxy'>GitHub repository</a>.</p>",
   "creators": [
     {
       "name": "Holmager, Nils Wendelboe",
@@ -27,7 +27,7 @@
   ],
   "related_identifiers": [
     {
-      "identifier": "10.5281/zenodo.19732890",
+      "identifier": "10.5281/zenodo.19732889",
       "relation": "isDerivedFrom",
       "resource_type": "software",
       "scheme": "doi"
@@ -39,13 +39,13 @@
       "scheme": "doi"
     },
     {
-      "identifier": "10.5281/zenodo.25633192",
+      "identifier": "10.5281/zenodo.25633191",
       "relation": "isSupplementTo",
       "resource_type": "publication-report",
       "scheme": "doi"
     },
     {
-      "identifier": "10.5281/zenodo.20742416",
+      "identifier": "10.5281/zenodo.18417871",
       "relation": "isSupplementTo",
       "resource_type": "publication-preprint",
       "scheme": "doi"
