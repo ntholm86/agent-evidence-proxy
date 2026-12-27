@@ -1,6 +1,6 @@
 ﻿[package]
 name = "agent-evidence-proxy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Agent Evidence Proxy (AEP): fail-closed capture, evidence ledger, release."
 license = "MIT"

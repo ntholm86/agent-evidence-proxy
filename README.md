@@ -144,7 +144,7 @@ Requires Rust stable.
 
 ```sh
 cd proxy-rust
-cargo test    # 36 unit tests: handlers, ledger integrity, JCS canonicalization, ULID
+cargo test    # 50 unit tests: handlers, capture profiles, ledger integrity, concurrency, JCS, ULID
 cargo build --release
 ```
 
@@ -168,8 +168,8 @@ CI builds and uploads artifacts for Windows x86_64 and Linux x86_64 on every pus
 
 ## Cite this release
 
-Use [CITATION.cff](./CITATION.cff) for the current release metadata. The
-v0.1.0 Zenodo deposit is reserved as
+Use [CITATION.cff](./CITATION.cff) for the current release metadata (v0.2.0).
+The previous v0.1.0 Zenodo archive is
 [10.5281/zenodo.24624043](https://doi.org/10.5281/zenodo.24624043).
 
 ---

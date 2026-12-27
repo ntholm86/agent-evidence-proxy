@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 - 2026-12-27
+
+- **Proxy and ledger fail-closed hardening (50 unit tests).** Serialized
+  same-session ledger appends with per-session mutexes (normalized for Windows
+  case-insensitive paths); restricted crash-recovery truncation strictly to
+  torn or unterminated final lines at EOF while failing closed on interior
+  corruption and `sid` mismatches; preserved upstream HTTP status codes and
+  `Content-Type` headers; disabled automatic upstream redirects; refused
+  multi-choice requests (`n > 1` / `candidateCount > 1`); recorded
+  `capture.response` (`status`, `sha256`, `bytes`) and `usage_raw` omission
+  digests across profiles; preserved pre-redaction `transparency` flags;
+  added OpenAI `message.function_call` fallback and multi-block Anthropic text
+  concatenation; and isolated `pointer/hash` payload files per capture.
 
 - **Continuations are retired.** AEP refuses streaming, and each entry holds
   one complete reply released only after it is durable, so the `cont` field,
